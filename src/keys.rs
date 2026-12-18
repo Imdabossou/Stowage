@@ -26,6 +26,7 @@ actions! {
     Up "Parent folder" "Alt+Up"
     Home "Home folder" "Alt+Home"
     Refresh "Refresh" "F5"
+    OpenWith "Open with another program" "Ctrl+Enter"
     NewTab "New tab" "Ctrl+T"
     CloseTab "Close tab" "Ctrl+W"
     NextTab "Next tab" "Ctrl+Tab"
@@ -41,6 +42,7 @@ actions! {
     CopyOther "Copy to the next pane" "Ctrl+Shift+C"
     MoveOther "Move to the next pane" "Ctrl+Shift+M"
     CopyPath "Copy path as text" "Ctrl+Alt+C"
+    CopyQuoted "Copy path with quotes, for a terminal" ""
     SelectAll "Select all" "Ctrl+A"
     Invert "Invert selection" "Ctrl+I"
     Hidden "Show or hide hidden files" "Ctrl+H"
@@ -156,7 +158,7 @@ mod tests {
     #[test]
     fn defaults_parse_are_allowed_and_unique() {
         let mut seen = vec![];
-        for &a in Action::ALL {
+        for &a in Action::ALL.iter().filter(|a| !a.default_key().is_empty()) {
             let s = Shortcut::parse(a.default_key()).unwrap_or_else(|| panic!("{a:?}"));
             assert!(s.allowed() && !seen.contains(&s), "{a:?}");
             assert_eq!(Shortcut::parse(&s.to_string()), Some(s));

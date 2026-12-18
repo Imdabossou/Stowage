@@ -227,6 +227,8 @@ pub struct Watch {
     pub stamps: HashMap<PathBuf, Option<SystemTime>>,
     pub places: Vec<Place>,
     pub drives: Vec<Place>,
+    /// Every partition with files on it, in use or not.
+    pub disks: Vec<crate::drives::Drive>,
 }
 
 pub fn watch(wake: impl Fn() + Send + 'static) -> Arc<Mutex<Watch>> {
@@ -234,15 +236,25 @@ pub fn watch(wake: impl Fn() + Send + 'static) -> Arc<Mutex<Watch>> {
     let weak = Arc::downgrade(&shared);
     std::thread::spawn(move || {
         let places = places();
+        let mut table = String::new();
+        let mut disks = vec![];
         while let Some(shared) = weak.upgrade() {
             let dirs = shared.lock().unwrap().dirs.clone();
             // Without holding the lock: this is the part that can hang on a dead share.
             let stamps: HashMap<_, _> = dirs.into_iter().map(|d| (d.clone(), stamp(&d))).collect();
-            let drives = parse_mounts(&fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+            let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+            let drives = parse_mounts(&mounts);
+            // Asking about drives starts a program, so only do it when one came, went or was mounted.
+            let now = mounts + &fs::read_to_string("/proc/partitions").unwrap_or_default();
+            if now != table {
+                table = now;
+                disks = crate::drives::list();
+            }
             let mut w = shared.lock().unwrap();
-            let changed = w.stamps != stamps || w.drives != drives || w.places != places;
+            let changed = w.stamps != stamps || w.drives != drives || w.disks != disks || w.places != places;
             w.stamps = stamps;
             w.drives = drives;
+            w.disks.clone_from(&disks);
             w.places.clone_from(&places);
             drop(w);
             if changed {

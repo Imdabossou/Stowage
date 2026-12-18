@@ -1,5 +1,9 @@
 mod app;
+mod clipboard;
 mod config;
+mod desktop;
+mod dnd;
+mod drives;
 mod keys;
 mod layout;
 mod listing;
