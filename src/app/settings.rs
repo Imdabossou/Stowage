@@ -147,7 +147,7 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 290.0, 26.0), Sense::hover());
                 text(ui.painter(), r.left_center(), r.width(), a.label(), 14.0, palette(ui).text);
                 let mut other = self.config.aliases.get(a.id()).cloned().unwrap_or_default();
-                let edit = egui::TextEdit::singleline(&mut other).id_salt(a.id()).hint_text("Short name").desired_width(90.0);
+                let edit = egui::TextEdit::singleline(&mut other).id_salt(a.id()).hint_text("None").desired_width(90.0);
                 if ui.add(edit).changed() {
                     if other.is_empty() {
                         self.config.aliases.remove(a.id());

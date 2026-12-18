@@ -501,3 +501,28 @@ fn a_hostile_or_damaged_zip_does_no_harm() {
     assert!(out.record.is_none() && !out.errors.is_empty());
     assert_eq!(names(&b), before);
 }
+
+#[test]
+fn zips_items_that_share_a_name() {
+    let t = dir();
+    for d in ["a", "b", "c"] {
+        write(&t.path().join(d).join("x.txt"), d);
+    }
+    let items = ["a", "b", "c"].map(|d| t.path().join(d).join("x.txt")).to_vec();
+    let out = go(Job::Compress { items, dest: t.path().into(), name: "all.zip".into() });
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let list = crate::archive::list(&t.path().join("all.zip"), &AtomicBool::new(false)).unwrap();
+    assert_eq!(list.iter().map(|i| i.path.to_str().unwrap()).collect::<Vec<_>>(), ["x.txt", "x (2).txt", "x (3).txt"]);
+}
+
+/// Two names of one file look the same as a drive that ignores case, up to the last step.
+#[test]
+fn a_second_name_for_the_same_file_is_never_lost() {
+    let t = dir();
+    let (a, b) = (t.path().join("a"), t.path().join("A"));
+    write(&a, "1");
+    fs::hard_link(&a, &b).unwrap();
+    let out = go(Job::Rename { from: a, name: "A".into() });
+    assert!(!out.errors.is_empty() && out.record.is_none());
+    assert_eq!(names(t.path()), ["A", "a"]);
+}

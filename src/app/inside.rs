@@ -26,6 +26,8 @@ pub(super) struct Inside {
     chosen: BTreeSet<PathBuf>,
     last: usize,
     pub(super) rect: Rect,
+    /// Keys go here and not to the pane behind, until a pane is clicked.
+    active: bool,
     stop: Arc<AtomicBool>,
 }
 
@@ -96,12 +98,30 @@ impl Inside {
             chosen: BTreeSet::new(),
             last: 0,
             rect: Rect::NOTHING,
+            active: true,
             stop,
         }
     }
 
-    pub(super) fn typing(&self, ctx: &egui::Context) -> bool {
-        ctx.memory(|m| m.has_focus(box_id()))
+    /// Deals with the keys pressed, if this window has the keyboard. The second result is whether to close it.
+    pub(super) fn keyboard(&mut self, ctx: &egui::Context) -> (bool, bool) {
+        if let Some(p) = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten()) {
+            self.active = self.rect.contains(p);
+        }
+        if !self.active {
+            return (false, false);
+        }
+        if ctx.memory(|m| m.has_focus(box_id())) {
+            return (true, false);
+        }
+        let (close, all, up) = ctx.input(|i| (i.key_pressed(Key::Escape), i.modifiers.ctrl && i.key_pressed(Key::A), i.key_pressed(Key::Backspace)));
+        if all {
+            self.chosen = self.rows.iter().map(|r| r.path.clone()).collect();
+        }
+        if up && let Some(d) = self.dir.parent().map(Path::to_path_buf) {
+            self.go(d);
+        }
+        (true, close)
     }
 
     fn update(&mut self) {

@@ -307,6 +307,10 @@ impl Tab {
             let marks = self.marks();
             self.entries.retain(|e| e.rel == rel || !e.rel.starts_with(rel));
             self.refilter(hidden, marks);
+            // What's still being read was asked for with this folder open.
+            if self.loading.is_some() {
+                self.start_load();
+            }
         } else {
             self.open.insert(rel.into());
             self.start_load();

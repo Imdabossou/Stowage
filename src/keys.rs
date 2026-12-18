@@ -168,6 +168,9 @@ impl Keys {
         let mut out = vec![];
         let mut swallow = false;
         events.retain(|e| {
+            if matches!(e, Event::Copy | Event::Cut | Event::Paste(_)) {
+                begun.clear();
+            }
             if matches!(e, Event::Text(_)) && (swallow || !begun.is_empty()) {
                 return false;
             }

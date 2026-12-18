@@ -221,6 +221,8 @@ pub struct App {
     styled: Option<(config::Style, Option<Color32>)>,
     /// The first presses of a longer shortcut.
     begun: keys::Presses,
+    /// The last Ctrl+V was already dealt with.
+    pasted: bool,
     /// The archive being looked into.
     inside: Option<Inside>,
     may_save: bool,
@@ -276,6 +278,7 @@ impl App {
             drop_rows: vec![],
             styled: None,
             begun: vec![],
+            pasted: false,
             inside: None,
             fonts: None,
             fonts_asked: false,
@@ -782,9 +785,18 @@ impl App {
 
     fn keyboard(&mut self, ctx: &egui::Context) {
         // An open menu has the keyboard, or Escape would clear the selection instead of closing it.
-        if self.dialog.is_some() || egui::Popup::is_any_open(ctx) || self.inside.as_ref().is_some_and(|i| i.typing(ctx)) {
+        if self.dialog.is_some() || egui::Popup::is_any_open(ctx) {
             self.begun.clear();
             return;
+        }
+        if let Some(i) = &mut self.inside {
+            let (took, close) = i.keyboard(ctx);
+            if close {
+                self.inside = None;
+            }
+            if took {
+                return self.begun.clear();
+            }
         }
         let query_box = query_id(self.tab().id);
         let focused = ctx.memory(|m| m.focused());
@@ -800,7 +812,6 @@ impl App {
         let text_chosen =
             in_box && egui::text_edit::TextEditState::load(ctx, query_box).and_then(|s| s.cursor.char_range()).is_some_and(|r| !r.is_empty());
         let mut type_into_box = false;
-        let looking = self.inside.is_some();
         let mut later = vec![];
         events.retain_mut(|e| match e {
             Event::Copy | Event::Cut if !text_chosen => {
@@ -808,7 +819,20 @@ impl App {
                 false
             }
             Event::Paste(t) if !in_box || (*t == self.clip.text && !self.clip.files.is_empty()) => {
+                self.pasted = true;
                 self.paste(std::mem::take(t));
+                false
+            }
+            // The window library only reports a paste if there's text. Files can come without any.
+            Event::PasteImage(_) if !in_box => {
+                self.pasted = true;
+                self.paste(String::new());
+                false
+            }
+            Event::Key { key: Key::V, pressed: false, modifiers: m, .. } => {
+                if !std::mem::take(&mut self.pasted) && m.ctrl && !m.shift && !m.alt && !in_box {
+                    self.paste(String::new());
+                }
                 false
             }
             Event::Text(t) if !in_box && !t.trim().is_empty() => {
@@ -844,7 +868,6 @@ impl App {
                             t.click(c, true, false);
                         }
                     }
-                    Key::Escape if looking && !in_box => self.inside = None,
                     Key::Escape => {
                         ctx.memory_mut(|m| m.surrender_focus(query_box));
                         if t.query.is_empty() && !t.deep {

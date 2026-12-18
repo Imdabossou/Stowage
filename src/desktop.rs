@@ -371,7 +371,13 @@ pub fn launch(p: &Program, files: &[PathBuf]) -> Result<(), String> {
     for mut c in commands(p, files) {
         if p.terminal {
             let t = terminal().ok_or("No terminal was found. Set the TERMINAL environment variable to the one you use.")?;
-            let hold = if matches!(&t[..], "gnome-terminal" | "ptyxis" | "kgx") { "--" } else { "-e" };
+            let hold = if matches!(&t[..], "gnome-terminal" | "ptyxis" | "kgx") {
+                "--"
+            } else if t == "xfce4-terminal" {
+                "-x"
+            } else {
+                "-e"
+            };
             c.splice(0..0, [t.into(), hold.into()]);
         }
         run(&c, &[])?;

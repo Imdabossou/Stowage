@@ -324,7 +324,7 @@ impl App {
                 self.zoom(&t.dir.clone(), by);
             }
         }
-        t.fit(list.size(), self.config.style.row);
+        t.fit(list.size(), self.config.style.row.clamp(14.0, 100.0));
         ui.scope_builder(UiBuilder::new().max_rect(list).id_salt("list"), |ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             ui.style_mut().always_scroll_the_only_direction = true;

@@ -24,7 +24,7 @@ pub fn stem(name: &str) -> Option<&str> {
     Some(&name[..name.len() - end])
 }
 
-fn is_zip(path: &Path) -> bool {
+pub fn is_zip(path: &Path) -> bool {
     let mut start = [0; 4];
     File::open(path).and_then(|mut f| f.read_exact(&mut start)).is_ok() && matches!(&start, b"PK\x03\x04" | b"PK\x05\x06")
 }
@@ -115,13 +115,22 @@ fn list_other(path: &Path, stop: &AtomicBool) -> io::Result<Vec<Item>> {
         let _ = err.read_to_string(&mut s);
         s
     });
+    let (tx, lines) = std::sync::mpsc::channel();
+    let from = BufReader::new(child.stdout.take().unwrap());
+    std::thread::spawn(move || from.lines().map_while(Result::ok).try_for_each(|l| tx.send(l)));
     let mut out = vec![];
-    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+    // One big file inside can take minutes, so don't wait for the next line to notice `stop`.
+    loop {
+        use std::sync::mpsc::RecvTimeoutError::*;
         if stop.load(Ordering::Relaxed) {
             let _ = child.kill();
             break;
         }
-        out.extend(mtree(&line?));
+        match lines.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(l) => out.extend(mtree(&l)),
+            Err(Timeout) => {}
+            Err(Disconnected) => break,
+        }
     }
     let ok = child.wait()?.success();
     let said = said.join().unwrap_or_default();
@@ -181,7 +190,8 @@ fn unpack_zip(archive: &Path, picks: &[PathBuf], into: &Path, p: &Progress) -> i
         }
     }
     let disk = rustix::fs::statvfs(into)?;
-    if total > disk.f_bavail.saturating_mul(disk.f_frsize) {
+    // Some network drives don't say how big they are.
+    if disk.f_blocks > 0 && total > disk.f_bavail.saturating_mul(disk.f_frsize) {
         return Err(io::ErrorKind::StorageFull.into());
     }
     p.total.store(total, Ordering::Relaxed);
@@ -285,8 +295,22 @@ pub fn pack(items: &[PathBuf], to: &Path, p: &Progress) -> io::Result<Vec<String
     let mut zip = ZipWriter::new(BufWriter::new(file)).set_auto_large_file();
     let mut left_out = vec![];
     let own = fs::symlink_metadata(to)?;
+    let mut used = HashSet::new();
     for item in items {
-        add(&mut zip, item, &PathBuf::from(item.file_name().unwrap_or_default()), (own.dev(), own.ino()), &mut left_out, p)?;
+        // Search results from different folders can share a name.
+        let old = Path::new(item.file_name().unwrap_or_default());
+        let mut name = old.to_path_buf();
+        let mut n = 2;
+        while !used.insert(name.clone()) {
+            let mut s = old.file_stem().unwrap_or_default().to_owned();
+            s.push(format!(" ({n})"));
+            if let Some(e) = old.extension() {
+                s.push(".");
+                s.push(e);
+            }
+            (name, n) = (s.into(), n + 1);
+        }
+        add(&mut zip, item, &name, (own.dev(), own.ino()), &mut left_out, p)?;
     }
     zip.finish().map_err(zip_problem)?.into_inner().map_err(|e| e.into_error())?;
     Ok(left_out)

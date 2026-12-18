@@ -119,10 +119,13 @@ fn read(path: &Path, kind: &str, hidden: bool, stop: &AtomicBool) -> (Body, Vec<
     if crate::thumbs::possible(kind) {
         return (Body::Picture, details);
     }
-    if crate::archive::stem(&path.to_string_lossy()).is_some() {
+    // Only a ZIP has a list of its contents. Others have to be read from start to end.
+    let quick = crate::archive::is_zip(path) || m.len() < 50 << 20;
+    if quick && crate::archive::stem(&path.to_string_lossy()).is_some() {
         let list = crate::archive::list(path, stop).unwrap_or_default();
         let files = list.iter().filter(|i| !i.is_dir);
-        let sum = format!("{} files, {}", files.clone().count(), fmt_size(files.map(|i| i.size).sum()));
+        let n = files.clone().count();
+        let sum = format!("{n} file{}, {}", if n == 1 { "" } else { "s" }, fmt_size(files.map(|i| i.size).sum()));
         let mut details = details;
         details.insert(0, ("Contains", sum));
         let show =

@@ -134,8 +134,10 @@ pub fn problems(items: &[(PathBuf, OsString)]) -> Vec<Option<&'static str>> {
             if crate::ops::check_name(name).is_err() {
                 Some("can't be used")
             } else if times[to.as_path()] > 1 {
-                Some("used twice")
-            } else if from != to && !sources.contains(to.as_path()) && std::fs::symlink_metadata(to).is_ok() {
+                Some("is used twice")
+            } else if name.len() > 255 {
+                Some("is too long")
+            } else if from != to && !sources.contains(to.as_path()) && std::fs::symlink_metadata(to).is_ok() && !crate::ops::same_file(from, to) {
                 Some("already exists")
             } else {
                 None
@@ -174,9 +176,10 @@ mod tests {
         std::fs::write(t.path().join("c"), "").unwrap();
         let p = |a: &str, b: &str| (t.path().join(a), OsString::from(b));
         assert_eq!(problems(&[p("a", "b"), p("b", "a")]), [None, None]);
+        assert_eq!(problems(&[p("a", &"x".repeat(256))]), [Some("is too long")]);
         assert_eq!(
             problems(&[p("a", "x"), p("b", "x"), p("d", "c"), p("e", "a/b")]),
-            [Some("used twice"), Some("used twice"), Some("already exists"), Some("can't be used")]
+            [Some("is used twice"), Some("is used twice"), Some("already exists"), Some("can't be used")]
         );
     }
 }

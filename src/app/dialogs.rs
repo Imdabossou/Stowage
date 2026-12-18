@@ -162,7 +162,12 @@ impl App {
                 ui.set_width(230.0);
                 ui.weak(format!("{} to {}", count(files.len(), "item"), listing::display(Path::new(dest.file_name().unwrap_or(dest.as_os_str())))));
                 ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
-                    let choices: &[_] = if run { &[("Start it with these", 4)] } else { &[("Copy here", 1), ("Move here", 2)] };
+                    // On some drives every file counts as a program, so copying next to it has to stay possible.
+                    let choices: &[_] = match run {
+                        false => &[("Copy here", 1), ("Move here", 2)],
+                        true if files.iter().all(|f| f.parent() == dest.parent()) => &[("Start it with these", 4)],
+                        true => &[("Start it with these", 4), ("Copy to this folder", 1), ("Move to this folder", 2)],
+                    };
                     for &(l, i) in choices.iter().chain(&[("Cancel", 3)]) {
                         if ui.add(egui::Button::new(l).frame(false)).clicked() {
                             pick = i;
@@ -172,7 +177,8 @@ impl App {
             });
         });
         let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p)));
-        let (items, dest) = (files.to_vec(), dest.to_path_buf());
+        let folder = dest.parent().filter(|_| run && pick < 3).unwrap_or(dest).to_path_buf();
+        let (items, dest) = (files.to_vec(), folder);
         match pick {
             1 => self.worker.submit(Job::Copy { items, dest, clash: None }),
             2 => self.worker.submit(Job::Move { items, dest, clash: None }),

@@ -138,11 +138,15 @@ delegate_noop!(State: WlDataDeviceManager);
 
 impl Dispatch<wl_seat::WlSeat, ()> for State {
     fn event(s: &mut Self, seat: &wl_seat::WlSeat, e: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = e
-            && c.contains(wl_seat::Capability::Pointer)
-            && s.pointer.is_none()
-        {
-            s.pointer = Some(seat.get_pointer(qh, ()));
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = e {
+            // A mouse that comes back after being unplugged is a new one.
+            if !c.contains(wl_seat::Capability::Pointer) {
+                if let Some(old) = s.pointer.take().filter(|p| p.version() >= 3) {
+                    old.release();
+                }
+            } else if s.pointer.is_none() {
+                s.pointer = Some(seat.get_pointer(qh, ()));
+            }
         }
     }
 }

@@ -75,7 +75,11 @@ impl Thumbs {
                     // A damaged file must not end the thread.
                     let picture = std::panic::catch_unwind(|| makers.make(&key, &kind)).unwrap_or(None);
                     let sent = tx.send((key.clone(), picture.map(to_egui))).is_ok();
-                    shared.queue.lock().unwrap().working.remove(&key);
+                    let mut q = shared.queue.lock().unwrap();
+                    q.working.remove(&key);
+                    // Asked for again in the meantime, by every frame that was drawn.
+                    q.wanted.retain(|(k, _)| *k != key);
+                    drop(q);
                     if !sent {
                         return;
                     }
@@ -191,9 +195,12 @@ impl Makers {
                 let args = ["pdftoppm", "-png", "-singlefile", "-r", "110"].map(Into::into);
                 args.into_iter().chain([path.into(), stem.into()]).collect()
             }),
-            k if k.starts_with("video/") => run(|out| {
-                let a = ["ffmpeg", "-v", "quiet", "-nostdin", "-y", "-ss", "2", "-i"].map(Into::into);
-                a.into_iter().chain([path.into(), "-frames:v".into(), "1".into(), out.into()]).collect()
+            // The start is often black, but a short video has nothing later on.
+            k if k.starts_with("video/") => ["2", "0"].iter().find_map(|at| {
+                run(|out| {
+                    let a = ["ffmpeg", "-v", "quiet", "-nostdin", "-y", "-ss", at, "-i"].map(Into::into);
+                    a.into_iter().chain([path.into(), "-frames:v".into(), "1".into(), out.into()]).collect()
+                })
             }),
             _ => None,
         });

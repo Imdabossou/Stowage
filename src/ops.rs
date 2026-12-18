@@ -292,8 +292,25 @@ fn exists(p: &Path) -> bool {
     !matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
+/// Both paths lead to one and the same item.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::symlink_metadata(a), fs::symlink_metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
 /// Renames without ever replacing something at `to`.
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    match rename_plain(from, to) {
+        // Some drives ignore case, so a file is in its own way when only that changes.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && from != to && from.parent() == to.parent() && same_file(from, to) => {
+            let tmp = unfinished(from)?;
+            rename_plain(from, &tmp)?;
+            rename_plain(&tmp, to).or_else(|e| rename_plain(&tmp, from).and(Err(e)))
+        }
+        r => r,
+    }
+}
+
+fn rename_plain(from: &Path, to: &Path) -> io::Result<()> {
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(()),
         // Some network filesystems don't know the flag: check first instead.
@@ -498,7 +515,8 @@ fn extract(archive: &Path, picks: &[PathBuf], dest: &Path, p: &Progress, steps: 
                     }
                 }
             } else {
-                let inside = |p: &Path| p.ancestors().skip(1).any(|a| picks.iter().any(|q| q == a));
+                let all: BTreeSet<&Path> = picks.iter().map(PathBuf::as_path).collect();
+                let inside = |p: &Path| p.ancestors().skip(1).any(|a| all.contains(a));
                 for pick in picks.iter().filter(|p| exists(&tmp.join(p)) && !inside(p)) {
                     ready.push((tmp.join(pick), pick.file_name().unwrap_or_default().into()));
                 }
