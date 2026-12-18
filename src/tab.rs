@@ -3,10 +3,25 @@
 use crate::listing::{self, Entry, Loaded, Sort};
 use crate::search::{self, Results, Search};
 use eframe::egui;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::SystemTime;
+
+/// What's selected, for the footer.
+#[derive(Clone, Copy)]
+pub struct Stats {
+    pub count: usize,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// Where the cursor and the start of a range are, by name: row numbers change with the list.
+struct Marks {
+    cursor: Option<PathBuf>,
+    anchor: Option<PathBuf>,
+}
 
 pub struct Tab {
     pub id: u64,
@@ -28,6 +43,14 @@ pub struct Tab {
     /// Select these once they show up, after a paste or rename.
     pub want: Vec<PathBuf>,
     pub stamp: Option<SystemTime>,
+    /// The watcher's date that the last reload answered. It lags behind, so seeing it again is no news.
+    pub answered: Option<Option<SystemTime>>,
+    /// Needs fonts for more than Latin, Greek and Cyrillic.
+    pub foreign: bool,
+    pub hidden_count: usize,
+    /// Put the cursor on the best match once the results for a new query are in.
+    pick: bool,
+    stats: Cell<Option<Stats>>,
     pub found: Option<(usize, usize, bool, bool)>,
     search: Option<Search>,
     loading: Option<mpsc::Receiver<Loaded>>,
@@ -53,6 +76,11 @@ impl Tab {
             reveal: false,
             want: vec![],
             stamp: None,
+            answered: None,
+            foreign: false,
+            hidden_count: 0,
+            pick: false,
+            stats: Cell::new(None),
             found: None,
             search: None,
             loading: None,
@@ -80,6 +108,8 @@ impl Tab {
     }
 
     pub fn reload(&mut self, hidden: bool) {
+        // Only a new query may choose a row. After a delete, that would line up the next victim.
+        self.pick = false;
         if self.search.is_some() {
             self.start_search(hidden);
         } else {
@@ -126,27 +156,28 @@ impl Tab {
         self.scroll = 0.0;
         self.error = None;
         self.stamp = None;
+        self.answered = None;
+        self.pick = false;
+        self.stats.set(None);
         self.start_load();
     }
 
     /// Called whenever the filter text or the subfolder switch changed.
-    pub fn query_changed(&mut self, hidden: bool, sort: Sort) {
-        // A new query puts the cursor on its best match. Clearing it keeps the file you found.
-        if !self.query.is_empty() {
-            self.cursor = None;
-        }
-        if self.deep && !self.query.trim().is_empty() {
+    pub fn query_changed(&mut self, hidden: bool) {
+        // Clearing the query keeps the cursor on the file you found.
+        self.pick = !self.query.trim().is_empty();
+        if self.deep && self.pick {
             match &self.search {
                 Some(s) => s.set_query(&self.query),
                 None => self.start_search(hidden),
             }
         } else if self.search.take().is_some() {
             self.found = None;
-            self.entries.clear();
+            self.set_entries(vec![], hidden);
             self.start_load();
-            self.refilter(hidden, sort);
         } else {
-            self.refilter(hidden, sort);
+            let marks = self.marks();
+            self.refilter(hidden, marks);
         }
     }
 
@@ -157,10 +188,13 @@ impl Tab {
     }
 
     pub fn poll(&mut self, hidden: bool, sort: Sort) {
-        if let Some(Results { entries, matched, seen, done, full }) = self.search.as_ref().and_then(Search::poll) {
-            self.entries = entries;
+        if let Some(r) = self.search.as_ref().and_then(Search::poll)
+            && r.query == self.query
+        {
+            let Results { entries, matched, seen, done, full, .. } = r;
             self.found = Some((matched, seen, done, full));
-            self.refilter(hidden, sort);
+            self.set_entries(entries, hidden);
+            self.pick &= !done;
         }
         if let Some(l) = self.loading.as_ref().and_then(|r| r.try_recv().ok()) {
             self.loading = None;
@@ -168,22 +202,20 @@ impl Tab {
                 return;
             }
             self.stamp = l.stamp;
-            match l.result {
-                Ok(e) => {
-                    self.entries = e;
-                    self.error = None;
-                }
-                Err(e) => {
-                    self.entries.clear();
-                    self.error = Some(e);
-                }
+            let mut entries = l.result.unwrap_or_else(|e| {
+                self.error = Some(e);
+                vec![]
+            });
+            if !entries.is_empty() {
+                self.error = None;
             }
-            listing::sort(&mut self.entries, sort);
-            self.refilter(hidden, sort);
+            listing::sort(&mut entries, sort);
+            self.set_entries(entries, hidden);
             if !self.want.is_empty() {
                 let want: HashSet<_> = std::mem::take(&mut self.want).into_iter().collect();
                 if let Some(i) = self.view.iter().position(|&i| want.contains(&self.entries[i].rel)) {
                     self.selected = want;
+                    self.stats.set(None);
                     self.cursor = Some(i);
                     self.anchor = i;
                     self.reveal = true;
@@ -194,14 +226,29 @@ impl Tab {
 
     pub fn resort(&mut self, hidden: bool, sort: Sort) {
         if self.search.is_none() {
+            let marks = self.marks();
             listing::sort(&mut self.entries, sort);
-            self.refilter(hidden, sort);
+            self.refilter(hidden, marks);
         }
     }
 
-    fn refilter(&mut self, hidden: bool, _sort: Sort) {
-        let at = self.cursor.and_then(|c| self.row(c)).map(|e| e.rel.clone());
-        if self.search.is_some() {
+    fn marks(&self) -> Marks {
+        let name = |i| self.row(i).map(|e| e.rel.clone());
+        Marks { cursor: self.cursor.and_then(name), anchor: name(self.anchor) }
+    }
+
+    fn set_entries(&mut self, entries: Vec<Entry>, hidden: bool) {
+        let marks = self.marks();
+        self.entries = entries;
+        self.foreign = self.entries.iter().any(|e| listing::needs_fonts(&e.text));
+        self.hidden_count = self.entries.iter().filter(|e| e.hidden()).count();
+        self.refilter(hidden, marks);
+    }
+
+    /// Works out the rows to show. `marks` must be taken before `entries` changes.
+    fn refilter(&mut self, hidden: bool, marks: Marks) {
+        let deep = self.search.is_some();
+        if deep {
             self.view = (0..self.entries.len()).collect();
         } else {
             let shown = (0..self.entries.len()).filter(|&i| hidden || !self.entries[i].hidden());
@@ -213,16 +260,22 @@ impl Tab {
                 self.view = hits.into_iter().map(|(_, i)| i).collect();
             }
         }
-        self.cursor = at.and_then(|rel| self.view.iter().position(|&i| self.entries[i].rel == rel));
-        if self.cursor.is_none() && !self.query.is_empty() && !self.view.is_empty() {
-            self.cursor = Some(0);
-            self.anchor = 0;
-            self.selected = [self.entries[self.view[0]].rel.clone()].into();
-        }
+        let find = |rel: PathBuf| self.view.iter().position(|&i| self.entries[i].rel == rel);
+        self.cursor = marks.cursor.and_then(find);
+        // If the file is gone, stay near where it was.
+        let near = self.anchor.min(self.view.len().saturating_sub(1));
+        self.anchor = marks.anchor.and_then(find).unwrap_or(near);
         // Never keep something selected that can't be seen: Delete must only act on visible rows.
         let visible: HashSet<_> = self.view.iter().map(|&i| &self.entries[i].rel).collect();
         self.selected.retain(|s| visible.contains(s));
-        self.anchor = self.anchor.min(self.view.len().saturating_sub(1));
+        if self.pick && !self.view.is_empty() {
+            self.cursor = Some(0);
+            self.anchor = 0;
+            self.selected = [self.entries[self.view[0]].rel.clone()].into();
+            // A search keeps going until its results are complete.
+            self.pick = deep;
+        }
+        self.stats.set(None);
     }
 
     pub fn row(&self, i: usize) -> Option<&Entry> {
@@ -246,6 +299,27 @@ impl Tab {
             self.anchor = i;
         }
         self.cursor = Some(i);
+        self.pick = false;
+        self.stats.set(None);
+    }
+
+    pub fn deselect(&mut self) {
+        self.selected.clear();
+        self.stats.set(None);
+    }
+
+    /// Remembered between frames: counting a huge folder 60 times a second would be felt.
+    pub fn stats(&self) -> Stats {
+        self.stats.get().unwrap_or_else(|| {
+            let chosen = self.view.iter().map(|&i| &self.entries[i]).filter(|e| !self.selected.is_empty() && self.selected.contains(&e.rel));
+            let s = chosen.fold(Stats { count: 0, files: 0, bytes: 0 }, |s, e| Stats {
+                count: s.count + 1,
+                files: s.files + usize::from(!e.is_dir),
+                bytes: s.bytes + e.size,
+            });
+            self.stats.set(Some(s));
+            s
+        })
     }
 
     pub fn move_cursor(&mut self, by: isize, extend: bool) {
@@ -254,7 +328,7 @@ impl Tab {
         }
         let last = self.view.len() - 1;
         let i = match self.cursor {
-            None => 0,
+            None => self.anchor.min(last),
             Some(c) => c.saturating_add_signed(by).min(last),
         };
         self.click(i, false, extend);
@@ -263,10 +337,12 @@ impl Tab {
 
     pub fn select_all(&mut self) {
         self.selected = self.view.iter().map(|&i| self.entries[i].rel.clone()).collect();
+        self.stats.set(None);
     }
 
     pub fn invert(&mut self) {
         self.selected = self.view.iter().map(|&i| &self.entries[i].rel).filter(|r| !self.selected.contains(*r)).cloned().collect();
+        self.stats.set(None);
     }
 
     /// Full paths of the selected rows, in the order shown. Something inside a selected folder is
@@ -288,9 +364,32 @@ mod tests {
     fn tab(names: &[&str]) -> Tab {
         let mut t = Tab::new(1, "/nowhere".into(), &egui::Context::default());
         t.loading = None;
-        t.entries = names.iter().map(|n| Entry { rel: n.into(), text: (*n).into(), ..Default::default() }).collect();
-        t.refilter(false, Sort::default());
+        t.set_entries(entries(names), false);
         t
+    }
+
+    fn entries(names: &[&str]) -> Vec<Entry> {
+        names.iter().map(|n| Entry { rel: n.into(), text: (*n).into(), ..Default::default() }).collect()
+    }
+
+    #[test]
+    fn a_vanished_file_does_not_select_the_next_match() {
+        let mut t = tab(&["report 1", "report 2", "report 3"]);
+        t.query = "report".into();
+        t.query_changed(false);
+        assert_eq!(t.selection(), [PathBuf::from("/nowhere/report 1")], "a new query picks its best match");
+        t.set_entries(entries(&["report 2", "report 3"]), false);
+        assert!(t.selection().is_empty() && t.cursor.is_none());
+    }
+
+    #[test]
+    fn the_cursor_and_range_start_follow_their_file() {
+        let mut t = tab(&["b", "c", "d"]);
+        t.click(1, false, false);
+        t.set_entries(entries(&["a", "b", "c", "d"]), false);
+        assert_eq!((t.cursor, t.anchor, t.stats().count), (Some(2), 2, 1));
+        t.resort(false, Sort { by: listing::Column::Name, down: true });
+        assert_eq!((&*t.row(t.cursor.unwrap()).unwrap().text, t.anchor), ("c", 1));
     }
 
     #[test]
@@ -299,10 +398,10 @@ mod tests {
         t.select_all();
         assert_eq!(t.selection().len(), 2);
         t.query = "ban".into();
-        t.query_changed(false, Sort::default());
+        t.query_changed(false);
         assert_eq!(t.selection(), [PathBuf::from("/nowhere/banana")]);
         t.query = "zzz".into();
-        t.query_changed(false, Sort::default());
+        t.query_changed(false);
         assert!(t.selection().is_empty());
     }
 

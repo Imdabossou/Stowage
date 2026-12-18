@@ -65,6 +65,11 @@ pub fn display(p: &Path) -> String {
         .collect()
 }
 
+/// Scripts that aren't in the built-in fonts.
+pub fn needs_fonts(s: &str) -> bool {
+    s.chars().any(|c| matches!(c as u32, 0x0590..=0x1cff | 0x2e80..=0xd7ff | 0xf900..=0xfaff | 0x20000..=0x3ffff))
+}
+
 fn secs(t: Option<SystemTime>) -> i64 {
     t.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64)
 }

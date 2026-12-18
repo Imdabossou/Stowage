@@ -1,9 +1,9 @@
 //! The window: places on the left, panes with tabs, the command box and the dialogs.
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, SavedPanes};
 use crate::keys::{Action, Shortcut};
 use crate::layout::{Node, Zone};
-use crate::listing::{self, Column, Entry, Place, Watch, fmt_size, fmt_time};
+use crate::listing::{self, Column, Place, Watch, fmt_size, fmt_time};
 use crate::ops::{Clash, Job, Outcome, Record, Worker};
 use crate::search::score;
 use crate::tab::Tab;
@@ -122,6 +122,9 @@ pub struct App {
     todo: Vec<Todo>,
     drop_rows: Vec<(Rect, PathBuf)>,
     last_accent: Option<Color32>,
+    may_save: bool,
+    /// The saved layout, kept as it is because this window was opened for particular folders.
+    session: Option<(Option<Node>, SavedPanes)>,
     fonts: Option<mpsc::Receiver<egui::FontDefinitions>>,
     fonts_asked: bool,
     quitting: bool,
@@ -132,7 +135,7 @@ impl App {
         let ctx = &cc.egui_ctx;
         crate::system_accent::start(ctx);
         theme::apply(ctx);
-        let (mut config, problem) = config::load();
+        let config::Read { mut config, problem, may_save } = config::load();
         set_theme(ctx, theme_flag.as_deref().unwrap_or(&config.theme));
         let wake = |ctx: &egui::Context| {
             let ctx = ctx.clone();
@@ -153,6 +156,8 @@ impl App {
             waiting: VecDeque::new(),
             clip: Clipboard::default(),
             message: (problem.clone().unwrap_or_default(), problem.is_some()),
+            may_save,
+            session: None,
             notes: mpsc::channel(),
             todo: vec![],
             drop_rows: vec![],
@@ -162,11 +167,14 @@ impl App {
             quitting: false,
             config: Config::default(),
         };
+        if !folders.is_empty() && config.layout.is_some() {
+            app.session = Some((config.layout.clone(), config.panes.clone()));
+        }
         // Reopen the last session, but only if the layout and the tabs agree with each other.
         let session = config.layout.take().filter(|n| {
             let mut ids = n.panes();
             ids.sort_unstable();
-            folders.is_empty() && ids.iter().copied().eq(config.panes.iter().filter(|(_, (t, _))| !t.is_empty()).map(|(id, _)| *id))
+            folders.is_empty() && ids.iter().eq(config.panes.keys()) && config.panes.values().all(|(tabs, _)| !tabs.is_empty())
         });
         if let Some(tree) = session {
             for (id, (dirs, active)) in std::mem::take(&mut config.panes) {
@@ -225,7 +233,8 @@ impl App {
                 }
                 let t = p.tab();
                 dirs.push(t.dir.clone());
-                if !t.busy() && !t.searching() && w.stamps.get(&t.dir).is_some_and(|s| *s != t.stamp) {
+                if !t.busy() && !t.searching() && w.stamps.get(&t.dir).is_some_and(|s| *s != t.stamp && t.answered != Some(*s)) {
+                    t.answered = w.stamps.get(&t.dir).copied();
                     t.reload(hidden);
                 }
             }
@@ -249,11 +258,14 @@ impl App {
 
     /// The settings and open tabs as they'd be saved now.
     fn snapshot(&mut self) -> Option<String> {
-        self.config.layout = Some(self.tree.clone());
-        self.config.panes = self.panes.iter().map(|(id, p)| (*id, (p.tabs.iter().map(|t| t.dir.clone()).collect(), p.active))).collect();
+        (self.config.layout, self.config.panes) = self.session.clone().unwrap_or_else(|| {
+            let panes = self.panes.iter().map(|(id, p)| (*id, (p.tabs.iter().map(|t| t.dir.clone()).collect(), p.active)));
+            (Some(self.tree.clone()), panes.collect())
+        });
         // A folder name that isn't valid Unicode can't be written, so save everything else.
         serde_json::to_string_pretty(&self.config).ok().or_else(|| {
             self.config.panes.clear();
+            self.config.layout = None;
             self.config.recent.retain(|p| p.to_str().is_some());
             self.config.pins.retain(|p| p.to_str().is_some());
             serde_json::to_string_pretty(&self.config).ok()
@@ -263,7 +275,7 @@ impl App {
     /// Saves a second after a change, and asks to be woken for it: an idle window draws nothing.
     fn autosave(&mut self, ctx: &egui::Context) {
         const DELAY: Duration = Duration::from_secs(1);
-        if self.snapshot().is_none_or(|now| now == self.saved) {
+        if !self.may_save || self.snapshot().is_none_or(|now| now == self.saved) {
             self.save_at = None;
             return;
         }
@@ -276,7 +288,7 @@ impl App {
 
     fn save(&mut self) {
         self.save_at = None;
-        if let Some(json) = self.snapshot().filter(|j| *j != self.saved) {
+        if let Some(json) = self.snapshot().filter(|j| self.may_save && *j != self.saved) {
             if let Err(e) = config::save(&json) {
                 self.message = (format!("Your settings couldn't be saved: {e}"), true);
             }
@@ -289,7 +301,9 @@ impl App {
             return self.ask(Dialog::Clash(job, names));
         }
         if let Some(r) = out.record {
-            self.undo.push(r);
+            // What couldn't be undone goes below the next one, so it doesn't block the rest.
+            let at = if out.undo && !out.cancelled { self.undo.len().saturating_sub(1) } else { self.undo.len() };
+            self.undo.insert(at, r);
             if self.undo.len() > 100 {
                 self.undo.remove(0);
             }
@@ -319,8 +333,7 @@ impl App {
             ctx.set_fonts(f);
             self.fonts = None;
         }
-        let needs = |e: &Entry| e.text.chars().any(|c| matches!(c as u32, 0x0590..=0x1cff | 0x2e80..=0xd7ff | 0xf900..=0xfaff | 0x20000..=0x3ffff));
-        if !self.fonts_asked && self.panes.values().flat_map(|p| &p.tabs[p.active].entries).any(needs) {
+        if !self.fonts_asked && self.panes.values().any(|p| p.tabs[p.active].foreign) {
             self.fonts_asked = true;
             let (tx, rx) = mpsc::channel();
             let ctx = ctx.clone();
@@ -428,11 +441,11 @@ impl App {
     }
 
     fn focus_box(&mut self, ctx: &egui::Context, deep: bool) {
-        let (hidden, sort) = (self.config.hidden, self.config.sort);
+        let hidden = self.config.hidden;
         let t = self.tab();
         if t.deep != deep {
             t.deep = deep;
-            t.query_changed(hidden, sort);
+            t.query_changed(hidden);
         }
         let id = t.id;
         ctx.memory_mut(|m| m.request_focus(query_id(id)));
@@ -448,7 +461,7 @@ impl App {
                 if path && !query.ends_with('/') {
                     query.push('/');
                 }
-                self.dialog = Some(Dialog::Palette { query, pick: 0, path, fresh: true, folder: PathBuf::new(), inside: vec![], loading: None });
+                self.ask(Dialog::Palette { query, pick: 0, path, fresh: true, folder: PathBuf::new(), inside: vec![], loading: None });
             }
             Action::Filter => self.focus_box(ctx, false),
             Action::Search => self.focus_box(ctx, true),
@@ -470,12 +483,12 @@ impl App {
             Action::SplitRight => self.split(Zone::Right, ctx),
             Action::SplitDown => self.split(Zone::Bottom, ctx),
             Action::NextPane => self.focus = self.next_pane(),
-            Action::NewFolder => self.dialog = Some(Dialog::Name { what: Naming::Folder(dir), text: "New folder".into(), fresh: true }),
-            Action::NewFile => self.dialog = Some(Dialog::Name { what: Naming::File(dir), text: "New file.txt".into(), fresh: true }),
+            Action::NewFolder => self.ask(Dialog::Name { what: Naming::Folder(dir), text: "New folder".into(), fresh: true }),
+            Action::NewFile => self.ask(Dialog::Name { what: Naming::File(dir), text: "New file.txt".into(), fresh: true }),
             Action::Rename => match &self.tab().selection()[..] {
                 [one] => {
                     let text = one.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    self.dialog = Some(Dialog::Name { what: Naming::Rename(one.clone()), text, fresh: true });
+                    self.ask(Dialog::Name { what: Naming::Rename(one.clone()), text, fresh: true });
                 }
                 [] => self.say("Select something to rename first."),
                 _ => self.say("Select just one item to rename."),
@@ -531,7 +544,7 @@ impl App {
                     self.message = ("No terminal was found. Set the TERMINAL environment variable to the one you use.".into(), true);
                 }
             }
-            Action::Settings => self.dialog = Some(Dialog::Settings { recording: None, note: String::new() }),
+            Action::Settings => self.ask(Dialog::Settings { recording: None, note: String::new() }),
         }
     }
 
@@ -566,7 +579,8 @@ impl App {
     // ---- Keyboard -----------------------------------------------------------------------
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() {
+        // An open menu has the keyboard, or Escape would clear the selection instead of closing it.
+        if self.dialog.is_some() || egui::Popup::is_any_open(ctx) {
             return;
         }
         let query_box = query_id(self.tab().id);
@@ -578,7 +592,7 @@ impl App {
         }
         let mut events = ctx.input_mut(|i| std::mem::take(&mut i.events));
         let actions = self.config.keys.take(&mut events, in_box);
-        let (hidden, sort) = (self.config.hidden, self.config.sort);
+        let hidden = self.config.hidden;
         let page = 20;
         // With no text selected in the box, copy and cut mean the files.
         let text_chosen =
@@ -598,6 +612,8 @@ impl App {
                 type_into_box = true;
                 true
             }
+            // Holding Enter would open the same file over and over.
+            Event::Key { key: Key::Enter, repeat: true, .. } => false,
             Event::Key { key, pressed: true, modifiers: m, .. } if !m.alt => {
                 let t = self.tab();
                 match key {
@@ -620,11 +636,11 @@ impl App {
                     Key::Escape => {
                         ctx.memory_mut(|m| m.surrender_focus(query_box));
                         if t.query.is_empty() && !t.deep {
-                            t.selected.clear();
+                            t.deselect();
                         } else {
                             t.query.clear();
                             t.deep = false;
-                            t.query_changed(hidden, sort);
+                            t.query_changed(hidden);
                         }
                     }
                     _ => return true,
@@ -779,7 +795,9 @@ impl App {
         );
         if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p)))
             && self.dialog.is_none()
-            && !egui::Popup::is_any_open(ui.ctx())
+            // On the pane itself, not on a menu above it. A press that closes a menu counts too:
+            // the next menu's commands must run on the pane they were opened in.
+            && ui.ctx().pointer_interact_pos().and_then(|p| ui.ctx().layer_id_at(p)) == Some(ui.layer_id())
         {
             self.focus = id;
         }
@@ -844,7 +862,7 @@ impl App {
     }
 
     fn path_bar(&mut self, ui: &mut egui::Ui, t: &mut Tab) {
-        let (hidden, sort) = (self.config.hidden, self.config.sort);
+        let hidden = self.config.hidden;
         ui.horizontal(|ui| {
             for (way, tip, on, a) in [
                 (vec2(-1.0, 0.0), "Back", !t.back.is_empty(), Action::Back),
@@ -878,7 +896,7 @@ impl App {
                 t.deep = !t.deep;
             }
             if edit.changed() || deep.clicked() {
-                t.query_changed(hidden, sort);
+                t.query_changed(hidden);
             }
             if deep.clicked() {
                 edit.request_focus();
@@ -966,9 +984,11 @@ impl App {
         self.rows(ui, t, list, size_w, time_w);
 
         // Footer
-        let chosen: Vec<&Entry> = t.view.iter().map(|&i| &t.entries[i]).filter(|e| t.selected.contains(&e.rel)).collect();
-        let note = if chosen.len() > 1 || chosen.iter().any(|e| !e.is_dir) {
-            format!("{} selected, {}", count(chosen.len(), "item"), fmt_size(chosen.iter().map(|e| e.size).sum()))
+        let chosen = t.stats();
+        let note = if chosen.files > 0 {
+            format!("{} selected, {}", count(chosen.count, "item"), fmt_size(chosen.bytes))
+        } else if chosen.count > 1 {
+            format!("{} selected", count(chosen.count, "folder"))
         } else if let Some((matched, seen, done, capped)) = t.found {
             let shown = if matched > t.view.len() { format!(" (best {} shown)", t.view.len()) } else { String::new() };
             let state = if capped {
@@ -980,7 +1000,7 @@ impl App {
             };
             format!("{}{shown} in {} files and folders{state}", count(matched, "match"), thousands(seen))
         } else {
-            let hidden = if self.config.hidden { 0 } else { t.entries.iter().filter(|e| e.hidden()).count() };
+            let hidden = if self.config.hidden { 0 } else { t.hidden_count };
             let extra = if hidden > 0 { format!(", {} hidden", thousands(hidden)) } else { String::new() };
             format!("{}{extra}", count(t.view.len(), "item"))
         };
@@ -992,11 +1012,11 @@ impl App {
         // The empty space below the rows takes right-clicks too.
         let back = ui.interact(list, ui.scope_id().with("background"), Sense::click());
         if back.clicked() {
-            t.selected.clear();
+            t.deselect();
             t.cursor = None;
         }
         if back.secondary_clicked() {
-            t.selected.clear();
+            t.deselect();
         }
         back.context_menu(|ui| self.folder_menu(ui));
         if t.view.is_empty() {
@@ -1328,7 +1348,8 @@ impl App {
         if done == Some(1) {
             let name = OsString::from(&*text);
             match what {
-                Naming::Rename(from) if from.file_name() == Some(&name) => {}
+                // Compared as shown, so a name with unreadable bytes isn't changed by accident.
+                Naming::Rename(from) if from.file_name().is_some_and(|n| n.to_string_lossy() == *text) => {}
                 Naming::Rename(from) => self.worker.submit(Job::Rename { from: from.clone(), name }),
                 Naming::Folder(dir) => self.worker.submit(Job::NewFolder { dir: dir.clone(), name }),
                 Naming::File(dir) => self.worker.submit(Job::NewFile { dir: dir.clone(), name }),
@@ -1628,7 +1649,8 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && self.worker.busy() && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !matches!(self.dialog, Some(Dialog::Busy)) {
-                self.ask(Dialog::Busy);
+                // Ahead of any open dialog, or closing would seem to do nothing.
+                self.waiting.extend(self.dialog.replace(Dialog::Busy));
             }
         }
         if self.quitting && !self.worker.busy() {

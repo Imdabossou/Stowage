@@ -128,7 +128,7 @@ impl Keys {
     pub fn take(&self, events: &mut Vec<Event>, typing: bool) -> Vec<Action> {
         let mut out = vec![];
         events.retain(|e| {
-            let Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
+            let Event::Key { key, pressed: true, modifiers, repeat, .. } = e else { return true };
             let s = Shortcut::from_press(*key, *modifiers);
             // These edit text while a text box is in use.
             if typing && (s.key == Key::Delete || (s.ctrl && !s.alt && !s.shift && matches!(s.key, Key::A | Key::Z))) {
@@ -136,7 +136,10 @@ impl Keys {
             }
             match Action::ALL.iter().copied().find(|&a| self.get(a) == Some(s)) {
                 Some(a) => {
-                    out.push(a);
+                    // Holding a key down must not delete, undo or create again and again.
+                    if !repeat || matches!(a, Action::NextTab | Action::PrevTab) {
+                        out.push(a);
+                    }
                     false
                 }
                 None => true,
@@ -159,6 +162,14 @@ mod tests {
             assert_eq!(Shortcut::parse(&s.to_string()), Some(s));
             seen.push(s);
         }
+    }
+
+    #[test]
+    fn holding_a_key_runs_its_command_once() {
+        let press = |repeat| Event::Key { key: Key::Delete, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE };
+        let mut events = vec![press(false), press(true), press(true)];
+        assert_eq!(Keys::default().take(&mut events, false), [Action::Trash]);
+        assert!(events.is_empty());
     }
 
     #[test]

@@ -225,7 +225,7 @@ fn a_changed_original_survives_a_move() {
     write(&f, "one");
     let then = fs::symlink_metadata(&f).unwrap();
     write(&f, "edited since");
-    assert!(remove_copied(vec![(f.clone(), then)]).is_err());
+    assert!(matches!(remove_copied(vec![(f.clone(), then)]), (0, Some(_))));
     assert_eq!(read(&f), "edited since");
 }
 
@@ -293,4 +293,88 @@ fn stopping_drops_everything_queued() {
     }
     assert!((0..3).all(|_| w.done.recv_timeout(std::time::Duration::from_secs(5)).unwrap().cancelled));
     assert!(!w.busy() && names(t.path()).is_empty());
+}
+
+#[test]
+fn long_names_still_get_a_free_name() {
+    let t = dir();
+    for name in ["x".repeat(255), format!("{}.txt", "é".repeat(125))] {
+        let f = t.path().join(name);
+        write(&f, "x");
+        let out = go(Job::Copy { items: vec![f], dest: t.path().into(), clash: None });
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        let copy = out.created[0].file_name().unwrap().to_str().expect("no half characters").to_owned();
+        assert!(copy.len() <= 255 && copy.contains(" (2)"));
+    }
+}
+
+#[test]
+fn a_failed_copy_with_read_only_folders_is_cleaned_up() {
+    let t = dir();
+    let (a, d) = (t.path().join("a"), t.path().join("d"));
+    write(&a.join("locked/deeper/f"), "x");
+    fs::create_dir(&d).unwrap();
+    for l in ["locked/deeper", "locked"] {
+        fs::set_permissions(a.join(l), fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let p = Progress::default();
+    let (tmp, _) = stage(&a, &d.join("a"), false, &p).unwrap();
+    discard(&tmp, &p);
+    assert!(names(&d).is_empty() && p.leftovers.lock().unwrap().is_empty());
+    for l in ["locked", "locked/deeper"] {
+        fs::set_permissions(a.join(l), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn a_move_that_loses_a_race_records_nothing() {
+    let t = dir();
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    write(&a, "mine");
+    write(&b, "someone else's");
+    let mut steps = vec![];
+    assert!(put(&a, &b, true, false, &Progress::default(), &mut steps).is_err());
+    assert!(steps.is_empty(), "undo must not touch a file we didn't make");
+}
+
+#[test]
+fn a_half_finished_move_never_offers_to_remove_the_copy() {
+    let Ok(far) = tempfile::tempdir_in("/dev/shm") else { return };
+    let t = dir();
+    let a = t.path().join("a");
+    write(&a.join("free/f"), "1");
+    write(&a.join("locked/g"), "2");
+    fs::set_permissions(a.join("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    let out = go(Job::Move { items: vec![a.clone()], dest: far.path().into(), clash: None });
+    fs::set_permissions(a.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(far.path().join("a/locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!((out.errors.len(), out.record.is_none()), (1, true));
+    assert_eq!((read(&far.path().join("a/free/f")), read(&far.path().join("a/locked/g"))), ("1".into(), "2".into()));
+    assert_eq!(read(&a.join("locked/g")), "2");
+}
+
+#[test]
+fn undo_gives_up_on_what_is_already_gone() {
+    let t = dir();
+    let f = t.path().join("f");
+    let rec = go(Job::NewFile { dir: t.path().into(), name: "f".into() }).record.unwrap();
+    fs::remove_file(&f).unwrap();
+    let out = go(Job::Undo(rec));
+    assert!(out.undo && out.errors.len() == 1 && out.record.is_none());
+}
+
+#[test]
+fn replacing_with_two_of_the_same_name_keeps_both() {
+    if !trash_sandbox() {
+        return;
+    }
+    let t = dir();
+    let (a, b, d) = (t.path().join("a/f"), t.path().join("b/f"), t.path().join("d"));
+    write(&a, "1");
+    write(&b, "2");
+    write(&d.join("f"), "old");
+    let out = go(Job::Copy { items: vec![a, b], dest: d.clone(), clash: Some(Clash::Replace) });
+    assert_eq!((read(&d.join("f")), read(&d.join("f (2)"))), ("1".into(), "2".into()));
+    go(Job::Undo(out.record.unwrap()));
+    assert_eq!((names(&d), read(&d.join("f"))), (vec!["f".into()], "old".into()));
 }

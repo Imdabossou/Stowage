@@ -4,7 +4,7 @@ use crate::listing::Entry;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 /// Only this many of the best matches are shown.
@@ -60,6 +60,7 @@ fn word_score(word: &str, text: &str) -> Option<i32> {
 
 #[derive(Default)]
 pub struct Results {
+    pub query: String,
     pub entries: Vec<Entry>,
     pub matched: usize,
     pub seen: usize,
@@ -73,6 +74,8 @@ struct Shared {
     count: AtomicUsize,
     found: Mutex<Vec<Found>>,
     query: Mutex<String>,
+    /// Signalled when the query changes or the search is dropped.
+    changed: Condvar,
 }
 
 struct Found {
@@ -93,6 +96,7 @@ impl Search {
             count: AtomicUsize::new(0),
             found: Mutex::default(),
             query: Mutex::new(query),
+            changed: Condvar::new(),
         });
         let (tx, results) = mpsc::channel();
         let s = shared.clone();
@@ -106,6 +110,7 @@ impl Search {
 
     pub fn set_query(&self, q: &str) {
         q.clone_into(&mut self.shared.query.lock().unwrap());
+        self.shared.changed.notify_all();
     }
 
     /// The newest results, if there are new ones.
@@ -116,7 +121,10 @@ impl Search {
 
 impl Drop for Search {
     fn drop(&mut self) {
+        // Under the lock, so the collector can't miss it just before it starts waiting.
+        let _query = self.shared.query.lock().unwrap();
         self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.changed.notify_all();
     }
 }
 
@@ -174,13 +182,19 @@ fn collect(dir: &Path, s: &Shared, tx: &mpsc::Sender<Results>, wake: impl Fn()) 
             }
             hits.sort_unstable_by(best);
             let entries = hits.par_iter().map(|&(_, i)| Entry::read(dir, all[i].rel.clone())).collect();
-            if tx.send(Results { entries, matched, seen: all.len(), done, full: all.len() >= MOST }).is_err() {
+            if tx.send(Results { query: query.clone(), entries, matched, seen: all.len(), done, full: all.len() >= MOST }).is_err() {
                 return;
             }
             wake();
         }
-        // Slower while files are still pouring in, since each round looks at all of them.
-        std::thread::sleep(Duration::from_millis(if finished { 25 } else { 120 }));
+        if finished {
+            // Nothing more to find, so sleep until the query changes.
+            let asked = s.query.lock().unwrap();
+            drop(s.changed.wait_while(asked, |q| *q == query && !s.stop.load(Ordering::Relaxed)).unwrap());
+        } else {
+            // Not too often while files are still pouring in, since each round looks at all of them.
+            std::thread::sleep(Duration::from_millis(120));
+        }
     }
 }
 

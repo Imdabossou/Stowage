@@ -7,10 +7,11 @@
 //!    another drive, which removes each original only after its copy is safely written.
 
 use rustix::fs::{CWD, RenameFlags, renameat_with};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -37,8 +38,13 @@ pub enum Job {
 #[derive(Clone, Debug)]
 pub enum Step {
     Created(PathBuf),
-    Moved { from: PathBuf, to: PathBuf },
+    Moved {
+        from: PathBuf,
+        to: PathBuf,
+    },
     Trashed(trash::TrashItem),
+    /// Just sent to the Trash from here. Becomes `Trashed` before the job ends.
+    InTrash(PathBuf),
 }
 
 /// What a finished job did, so it can be undone.
@@ -54,6 +60,8 @@ pub struct Outcome {
     pub record: Option<Record>,
     pub errors: Vec<String>,
     pub cancelled: bool,
+    /// This was an undo, so `record` holds only what couldn't be undone.
+    pub undo: bool,
     /// Names already present in the destination. Nothing was done; ask, then resubmit the job.
     pub clashes: Option<(Job, Vec<String>)>,
     /// New paths, for selecting them in the list.
@@ -68,6 +76,8 @@ pub struct Progress {
     pub waiting: AtomicUsize,
     cancel: AtomicBool,
     stop: AtomicBool,
+    /// Unfinished copies that couldn't be cleaned up.
+    leftovers: Mutex<Vec<String>>,
 }
 
 impl Progress {
@@ -106,7 +116,15 @@ impl Worker {
                 p.total.store(0, Ordering::Relaxed);
                 *p.label.lock().unwrap() = describe(&job, true);
                 wake();
-                let out = if p.cancelled() { Outcome { cancelled: true, ..Default::default() } } else { run(job, &p) };
+                let out = if p.cancelled() {
+                    Outcome { cancelled: true, ..Default::default() }
+                } else {
+                    // A bug in one job must not take the worker, and every later job, down with it.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job, &p))).unwrap_or_else(|_| Outcome {
+                        errors: vec!["Something went wrong inside Stowage. Please check the files you were working on.".into()],
+                        ..Default::default()
+                    })
+                };
                 p.waiting.fetch_sub(1, Ordering::Relaxed);
                 if outbox.send(out).is_err() {
                     return;
@@ -151,6 +169,12 @@ fn describe(job: &Job, active: bool) -> String {
 }
 
 pub fn run(job: Job, p: &Progress) -> Outcome {
+    let mut out = run_job(job, p);
+    out.errors.append(&mut p.leftovers.lock().unwrap());
+    out
+}
+
+fn run_job(job: Job, p: &Progress) -> Outcome {
     let mut out = Outcome { label: describe(&job, false), ..Default::default() };
     let mut steps = vec![];
     match job {
@@ -162,10 +186,7 @@ pub fn run(job: Job, p: &Progress) -> Outcome {
                     break;
                 }
                 match to_trash(&item) {
-                    Ok(Some(t)) => steps.push(Step::Trashed(t)),
-                    Ok(None) => {
-                        out.errors.push(format!("{} is in the Trash, but it can only be restored from there, not with Undo.", name_of(&item)))
-                    }
+                    Ok(full) => steps.push(Step::InTrash(full)),
                     Err(e) => out.errors.push(e),
                 }
             }
@@ -189,6 +210,7 @@ pub fn run(job: Job, p: &Progress) -> Outcome {
             return out;
         }
     }
+    let steps = find_in_trash(steps, &mut out.errors);
     if !steps.is_empty() {
         out.record = Some(Record { label: out.label.clone(), steps });
     }
@@ -254,20 +276,52 @@ fn real(p: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Moves one item to the Trash and finds its Trash entry, which Undo needs.
-fn to_trash(path: &Path) -> Result<Option<trash::TrashItem>, String> {
+/// Moves one item to the Trash. Returns where it really was.
+fn to_trash(path: &Path) -> Result<PathBuf, String> {
     let full = real(path).map_err(|e| explain(path, &e))?;
     if !exists(&full) {
         return Err(explain(path, &io::ErrorKind::NotFound.into()));
     }
-    trash::delete(&full).map_err(|e| format!("{} couldn't be moved to the Trash, so it was left alone: {e}", name_of(path)))?;
-    let items = trash::os_limited::list().unwrap_or_default();
-    // Older items from the same place may still be in there, so take the newest.
+    trash::delete(&full).map_err(|e| format!("{} couldn't be moved to the Trash: {e}", name_of(path)))?;
+    Ok(full)
+}
+
+/// The newest Trash entry for each place. Older ones with the same name may still be in there.
+fn newest_in_trash() -> HashMap<PathBuf, trash::TrashItem> {
     let written = |t: &trash::TrashItem| fs::metadata(&t.id).and_then(|m| m.modified()).ok();
-    Ok(items.into_iter().filter(|t| t.original_path() == full).max_by_key(written))
+    let mut newest: HashMap<PathBuf, (Option<std::time::SystemTime>, trash::TrashItem)> = HashMap::new();
+    for t in trash::os_limited::list().unwrap_or_default() {
+        let (path, when) = (t.original_path(), written(&t));
+        if newest.get(&path).is_none_or(|(w, _)| when > *w) {
+            newest.insert(path, (when, t));
+        }
+    }
+    newest.into_iter().map(|(p, (_, t))| (p, t)).collect()
+}
+
+/// Looks up the Trash entries Undo needs. Once per job, because it reads the whole Trash.
+fn find_in_trash(steps: Vec<Step>, errors: &mut Vec<String>) -> Vec<Step> {
+    if !steps.iter().any(|s| matches!(s, Step::InTrash(_))) {
+        return steps;
+    }
+    let mut found = newest_in_trash();
+    steps
+        .into_iter()
+        .filter_map(|s| match s {
+            Step::InTrash(path) => match found.remove(&path) {
+                Some(t) => Some(Step::Trashed(t)),
+                None => {
+                    errors.push(format!("{} is in the Trash, but it can only be restored from there, not with Undo.", name_of(&path)));
+                    None
+                }
+            },
+            s => Some(s),
+        })
+        .collect()
 }
 
 fn undo(record: Record, p: &Progress, out: &mut Outcome) {
+    out.undo = true;
     let mut left = vec![];
     for step in record.steps.into_iter().rev() {
         if p.cancelled() {
@@ -275,20 +329,28 @@ fn undo(record: Record, p: &Progress, out: &mut Outcome) {
             left.push(step);
             continue;
         }
-        let result = match &step {
+        // Whether trying again later could work, along with the problem.
+        let result: Result<(), (bool, String)> = match &step {
             // Even undoing a copy goes to the Trash, in case it was edited since.
-            Step::Created(path) => to_trash(path).map(drop),
-            Step::Moved { from, to } => move_one(to, from, p).map_err(|e| explain(from, &e)),
-            Step::Trashed(item) => trash::os_limited::restore_all([item.clone()]).map_err(|e| match e {
-                trash::Error::RestoreCollision { path, .. } => {
-                    format!("\u{201c}{}\u{201d} can't be restored because something with that name is there now.", name_of(&path))
-                }
-                e => format!("\u{201c}{}\u{201d} couldn't be restored from the Trash: {e}", item.name.to_string_lossy()),
+            Step::Created(path) => to_trash(path).map(drop).map_err(|e| (exists(path), e)),
+            Step::Moved { from, to } => move_one(to, from, p).map_err(|e| (!e.placed && exists(to), explain(from, &e.error))),
+            Step::Trashed(item) => trash::os_limited::restore_all([item.clone()]).map_err(|e| {
+                let name = item.name.to_string_lossy();
+                let text = match e {
+                    trash::Error::RestoreCollision { .. } => {
+                        format!("\u{201c}{name}\u{201d} can't be restored because something with that name is there now.")
+                    }
+                    e => format!("\u{201c}{name}\u{201d} couldn't be restored from the Trash: {e}"),
+                };
+                (exists(Path::new(&item.id)), text)
             }),
+            Step::InTrash(_) => Ok(()),
         };
-        if let Err(e) = result {
+        if let Err((again, e)) = result {
             out.errors.push(e);
-            left.push(step);
+            if again {
+                left.push(step);
+            }
         }
     }
     if !left.is_empty() {
@@ -298,23 +360,27 @@ fn undo(record: Record, p: &Progress, out: &mut Outcome) {
 }
 
 /// "photo.jpg" -> "photo (2).jpg", the first one that's free.
-fn free_name(dir: &Path, name: &OsStr, is_dir: bool) -> PathBuf {
+fn free_name(dir: &Path, name: &OsStr, is_dir: bool) -> io::Result<PathBuf> {
+    const LONGEST: usize = 255;
     let (stem, ext) = match (is_dir, Path::new(name).extension(), Path::new(name).file_stem()) {
-        (false, Some(e), Some(s)) => (s.to_owned(), Some(e.to_owned())),
-        _ => (name.to_owned(), None),
+        (false, Some(e), Some(s)) => (s.as_bytes(), [b".", e.as_bytes()].concat()),
+        _ => (name.as_bytes(), vec![]),
     };
-    (2u64..)
-        .map(|n| {
-            let mut s = stem.clone();
-            s.push(format!(" ({n})"));
-            if let Some(e) = &ext {
-                s.push(".");
-                s.push(e);
-            }
-            dir.join(s)
-        })
-        .find(|c| !exists(c))
-        .unwrap()
+    for n in 2u64.. {
+        let tail = [format!(" ({n})").as_bytes(), &ext].concat();
+        let mut keep = stem.len().min(LONGEST.saturating_sub(tail.len()));
+        // Don't cut a character in half.
+        while keep < stem.len() && keep > 0 && stem[keep] & 0xc0 == 0x80 {
+            keep -= 1;
+        }
+        let path = dir.join(OsStr::from_bytes(&[&stem[..keep], &tail].concat()));
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 fn transfer(job: Job, p: &Progress, steps: &mut Vec<Step>, out: &mut Outcome) {
@@ -376,12 +442,13 @@ fn transfer(job: Job, p: &Progress, steps: &mut Vec<Step>, out: &mut Outcome) {
             break;
         }
         let mut replace = false;
-        if here {
-            target = free_name(&dest, target.file_name().unwrap(), meta.is_dir());
-        } else if let Ok(old) = fs::symlink_metadata(&target) {
+        let mut rename = here;
+        if !here && let Ok(old) = fs::symlink_metadata(&target) {
             match clash {
                 Some(Clash::Skip) => continue,
-                Some(Clash::KeepBoth) => target = free_name(&dest, target.file_name().unwrap(), meta.is_dir()),
+                Some(Clash::KeepBoth) => rename = true,
+                // Two items of the same name in one go: replacing would undo what was just done.
+                Some(Clash::Replace) if out.created.contains(&target) => rename = true,
                 Some(Clash::Replace) => {
                     if src.starts_with(&target) || (old.dev() == meta.dev() && old.ino() == meta.ino()) {
                         out.errors.push(format!("\u{201c}{}\u{201d} can't replace itself or the folder it's in.", name_of(&src)));
@@ -391,6 +458,15 @@ fn transfer(job: Job, p: &Progress, steps: &mut Vec<Step>, out: &mut Outcome) {
                 }
                 None => {
                     out.errors.push(explain(&target, &io::ErrorKind::AlreadyExists.into()));
+                    continue;
+                }
+            }
+        }
+        if rename {
+            match free_name(&dest, target.file_name().unwrap_or_default(), meta.is_dir()) {
+                Ok(t) => target = t,
+                Err(e) => {
+                    out.errors.push(explain(&src, &e));
                     continue;
                 }
             }
@@ -415,58 +491,88 @@ fn put(src: &Path, target: &Path, moving: bool, replace: bool, p: &Progress, ste
     let mut old = None;
     if replace {
         match to_trash(target) {
-            Ok(t) => old = t,
+            Ok(t) => old = Some(t),
             Err(e) => {
-                ready.iter().for_each(|r| discard(r));
+                ready.iter().for_each(|r| discard(r, p));
                 return Err(e);
             }
         }
     }
     let result = match &ready {
-        Some(tmp) => rename_new(tmp, target).inspect_err(|_| discard(tmp)),
+        Some(tmp) => rename_new(tmp, target).inspect_err(|_| discard(tmp, p)).map_err(MoveError::from),
         None => move_one(src, target, p),
     };
     match result {
         Ok(()) => {
-            steps.extend(old.map(Step::Trashed));
+            steps.extend(old.map(Step::InTrash));
             steps.push(if moving { Step::Moved { from: src.into(), to: target.into() } } else { Step::Created(target.into()) });
             Ok(())
         }
-        Err(e) => {
-            if let Some(t) = old
-                && trash::os_limited::restore_all([t.clone()]).is_err()
+        Err(MoveError { error, placed: false, .. }) => {
+            // Nothing arrived, so whatever is at the target now isn't ours. Bring the old item back.
+            if let Some(path) = old
+                && newest_in_trash().remove(&path).is_none_or(|t| trash::os_limited::restore_all([t]).is_err())
             {
-                steps.push(Step::Trashed(t));
+                steps.push(Step::InTrash(path));
             }
-            // A move can fail after its copy is in place; that copy still belongs in the record.
-            if moving && exists(target) && exists(src) && !replace {
+            Err(explain(src, &error))
+        }
+        Err(MoveError { error, untouched, .. }) => {
+            // The copy arrived but the original is still there, at least in part. Undo may only
+            // take the copy away if the original is complete.
+            if untouched {
+                steps.extend(old.map(Step::InTrash));
                 steps.push(Step::Created(target.into()));
             }
-            Err(explain(src, &e))
+            Err(explain(src, &error))
         }
     }
 }
 
-fn move_one(src: &Path, target: &Path, p: &Progress) -> io::Result<()> {
+struct MoveError {
+    error: io::Error,
+    /// The item made it to its new place, and only removing the original failed.
+    placed: bool,
+    /// The original is still complete.
+    untouched: bool,
+}
+
+impl From<io::Error> for MoveError {
+    fn from(error: io::Error) -> Self {
+        MoveError { error, placed: false, untouched: true }
+    }
+}
+
+fn move_one(src: &Path, target: &Path, p: &Progress) -> Result<(), MoveError> {
     match rename_new(src, target) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
-        other => return other,
+        other => return other.map_err(MoveError::from),
     }
     p.total.fetch_add(tree_size(src, p), Ordering::Relaxed);
     let (tmp, copied) = stage(src, target, true, p)?;
     if let Err(e) = rename_new(&tmp, target) {
-        discard(&tmp);
-        return Err(e);
+        discard(&tmp, p);
+        return Err(e.into());
     }
-    remove_copied(copied).map_err(|e| io::Error::other(format!("copied, but part of the original couldn't be removed ({e})")))
+    let wrap = |e: io::Error| io::Error::other(format!("copied, but the original couldn't be removed completely ({e})"));
+    // The new names have to be on the disk as well as the contents before any original goes.
+    let safe = File::open(target.parent().unwrap_or(target)).and_then(|d| Ok(rustix::fs::syncfs(&d)?));
+    if let Err(e) = safe {
+        return Err(MoveError { error: wrap(e), placed: true, untouched: true });
+    }
+    match remove_copied(copied) {
+        (_, None) => Ok(()),
+        (removed, Some(e)) => Err(MoveError { error: wrap(e), placed: true, untouched: removed == 0 }),
+    }
 }
 
 /// An original and what it looked like when it was copied.
 type Copied = Vec<(PathBuf, Metadata)>;
 
 /// Removes exactly what was copied. Anything added or changed in the meantime stays.
-fn remove_copied(copied: Copied) -> io::Result<()> {
-    let mut first = None;
+/// Returns how many were removed and the first problem.
+fn remove_copied(copied: Copied) -> (usize, Option<io::Error>) {
+    let (mut removed, mut first) = (0, None);
     for (path, then) in copied.into_iter().rev() {
         let result = fs::symlink_metadata(&path).and_then(|now| {
             if then.is_dir() {
@@ -477,11 +583,12 @@ fn remove_copied(copied: Copied) -> io::Result<()> {
                 Err(io::Error::other(format!("{} changed while it was being moved", name_of(&path))))
             }
         });
-        if let Err(e) = result {
-            first.get_or_insert(e);
+        match result {
+            Ok(()) => removed += 1,
+            Err(e) => drop(first.get_or_insert(e)),
         }
     }
-    first.map_or(Ok(()), Err)
+    (removed, first)
 }
 
 fn same(a: &Metadata, b: &Metadata) -> bool {
@@ -501,19 +608,34 @@ fn stage(src: &Path, target: &Path, moving: bool, p: &Progress) -> io::Result<(P
     match copy_tree(src, &tmp, moving.then_some(dev), &mut copied, p) {
         Ok(()) => Ok((tmp, copied)),
         Err(e) => {
-            discard(&tmp);
+            discard(&tmp, p);
             Err(e)
         }
     }
 }
 
-/// Removes our own unfinished copy.
-fn discard(tmp: &Path) {
-    let _ = match fs::symlink_metadata(tmp) {
-        Ok(m) if m.is_dir() => fs::remove_dir_all(tmp),
+/// Removes our own unfinished copy, and says so if that fails.
+fn discard(tmp: &Path, p: &Progress) {
+    fn unlock(dir: &Path) {
+        // Copied folders keep their read-only mode, which would stop them being emptied.
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                unlock(&e.path());
+            }
+        }
+    }
+    let result = match fs::symlink_metadata(tmp) {
+        Ok(m) if m.is_dir() => {
+            unlock(tmp);
+            fs::remove_dir_all(tmp)
+        }
         Ok(_) => fs::remove_file(tmp),
         Err(_) => Ok(()),
     };
+    if let Err(e) = result {
+        p.leftovers.lock().unwrap().push(format!("An unfinished copy was left behind at {}: {e}", tmp.display()));
+    }
 }
 
 /// `only_dev` is set for moves, which must not reach into another drive mounted inside the folder.
