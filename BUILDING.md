@@ -4,6 +4,7 @@
 
 - [Rust](https://rustup.rs) (stable)
 - Linux with OpenGL, on X11 or Wayland
+- `bsdtar` (libarchive) for archives other than ZIP. Their tests are skipped without it
 
 ## Commands
 
@@ -36,11 +37,17 @@ Pushing a `v*` tag runs the checks and publishes a `.tar.gz` as a release.
 | File | What |
 | --- | --- |
 | `src/ops.rs` | Everything that changes files: copy, move, Trash, rename and undo |
+| `src/archive.rs`, `src/rename.rs` | Archives, and the new names when renaming many files |
 | `src/listing.rs` | Reading and sorting folders, drives, and noticing changes |
 | `src/search.rs` | Fuzzy matching and the subfolder search |
 | `src/tab.rs` | One open folder: its rows, filter and selection |
+| `src/grid.rs` | Where each item goes in every view |
+| `src/preview.rs`, `src/thumbs.rs` | The preview panel and thumbnails |
+| `src/clipboard.rs`, `src/dnd.rs` | Copy and paste, and dragging, with other programs |
+| `src/desktop.rs`, `src/drives.rs` | Installed programs and drives |
 | `src/layout.rs` | How panes split the window |
 | `src/keys.rs` | The list of commands and their shortcuts |
 | `src/config.rs` | `~/.config/stowage/config.json` |
-| `src/app.rs` | The window and dialogs |
+| `src/app.rs`, `src/app/` | The window, dialogs and settings |
 | `src/theme.rs`, `src/system_accent.rs` | Light, dark and the system accent colour |
+| `vendor/` | Two libraries with a fix. See [vendor/README.md](vendor/README.md) |
