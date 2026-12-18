@@ -29,6 +29,11 @@ zip = { version = "9.3", default-features = false, features = ["bzip2", "deflate
 [dev-dependencies]
 tempfile = "3"
 
+# Each has one fix: see vendor/README.md.
+[patch.crates-io]
+smithay-clipboard = { path = "vendor/smithay-clipboard" }
+winit = { path = "vendor/winit" }
+
 [profile.release]
 opt-level = 3
 lto = "thin"
