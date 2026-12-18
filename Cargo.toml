@@ -1,0 +1,28 @@
+[package]
+name = "stowage"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, keyboard-friendly file manager for Linux with panes, tabs and fuzzy search"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "6"
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
+opener = "0.9"
+rayon = "1.12"
+rustix = { version = "1.1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+trash = "5.3"
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

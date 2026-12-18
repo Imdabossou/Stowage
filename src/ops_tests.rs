@@ -1,0 +1,296 @@
+//! Tests that need the Trash only run when STOWAGE_TEST_TRASH is set, together with
+//! a throwaway XDG_DATA_HOME, so the real Trash is never touched.
+
+use super::*;
+
+fn dir() -> tempfile::TempDir {
+    // Next to the build output: the same drive as the sandboxed Trash.
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-files");
+    fs::create_dir_all(&base).unwrap();
+    tempfile::tempdir_in(base).unwrap()
+}
+
+fn go(job: Job) -> Outcome {
+    run(job, &Progress::default())
+}
+
+fn write(p: &Path, s: &str) {
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, s).unwrap();
+}
+
+fn read(p: &Path) -> String {
+    fs::read_to_string(p).unwrap()
+}
+
+fn names(d: &Path) -> Vec<String> {
+    let mut v: Vec<_> = fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    v.sort();
+    v
+}
+
+fn trash_sandbox() -> bool {
+    std::env::var_os("STOWAGE_TEST_TRASH").is_some() && std::env::var_os("XDG_DATA_HOME").is_some()
+}
+
+#[test]
+fn copies_a_tree_with_links_modes_and_dates() {
+    let t = dir();
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    write(&a.join("sub/x.txt"), "hello");
+    symlink("missing-target", a.join("sub/link")).unwrap();
+    fs::set_permissions(a.join("sub/x.txt"), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(a.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+    fs::create_dir(&b).unwrap();
+    let out = go(Job::Copy { items: vec![a.clone()], dest: b.clone(), clash: None });
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let c = b.join("a/sub");
+    assert_eq!(read(&c.join("x.txt")), "hello");
+    assert_eq!(fs::read_link(c.join("link")).unwrap(), Path::new("missing-target"));
+    let (m, n) = (fs::metadata(a.join("sub/x.txt")).unwrap(), fs::metadata(c.join("x.txt")).unwrap());
+    assert_eq!((m.mode(), m.modified().unwrap()), (n.mode(), n.modified().unwrap()));
+    assert_eq!(fs::metadata(&c).unwrap().mode() & 0o777, 0o555);
+    assert_eq!(names(&b), ["a"], "no temporary files left");
+    for d in [a.join("sub"), c] {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn a_clash_asks_first_and_changes_nothing() {
+    let t = dir();
+    let (a, d) = (t.path().join("f.txt"), t.path().join("d"));
+    write(&a, "new");
+    write(&d.join("f.txt"), "old");
+    for moving in [false, true] {
+        let (items, dest) = (vec![a.clone()], d.clone());
+        let out = go(if moving { Job::Move { items, dest, clash: None } } else { Job::Copy { items, dest, clash: None } });
+        assert_eq!(out.clashes.unwrap().1, ["f.txt"]);
+        assert!(out.record.is_none());
+        assert_eq!((read(&a), read(&d.join("f.txt"))), ("new".into(), "old".into()));
+    }
+}
+
+#[test]
+fn keep_both_and_skip_never_overwrite() {
+    let t = dir();
+    let (a, d) = (t.path().join("f.txt"), t.path().join("d"));
+    write(&a, "new");
+    write(&d.join("f.txt"), "old");
+    go(Job::Copy { items: vec![a.clone()], dest: d.clone(), clash: Some(Clash::Skip) });
+    assert_eq!(names(&d), ["f.txt"]);
+    go(Job::Copy { items: vec![a.clone()], dest: d.clone(), clash: Some(Clash::KeepBoth) });
+    assert_eq!((read(&d.join("f.txt")), read(&d.join("f (2).txt"))), ("old".into(), "new".into()));
+    go(Job::Move { items: vec![a.clone()], dest: d.clone(), clash: Some(Clash::KeepBoth) });
+    assert_eq!(read(&d.join("f (3).txt")), "new");
+    assert!(!a.exists());
+}
+
+#[test]
+fn same_names_from_different_folders_clash_with_each_other() {
+    let t = dir();
+    let (a, b, d) = (t.path().join("a/f"), t.path().join("b/f"), t.path().join("d"));
+    write(&a, "1");
+    write(&b, "2");
+    fs::create_dir(&d).unwrap();
+    let items = vec![a.clone(), b.clone()];
+    let out = go(Job::Move { items: items.clone(), dest: d.clone(), clash: None });
+    assert!(out.clashes.is_some() && a.exists() && b.exists());
+    go(Job::Move { items, dest: d.clone(), clash: Some(Clash::KeepBoth) });
+    assert_eq!((read(&d.join("f")), read(&d.join("f (2)"))), ("1".into(), "2".into()));
+}
+
+#[test]
+fn copying_into_the_same_folder_duplicates() {
+    let t = dir();
+    let a = t.path().join("f.tar");
+    write(&a, "x");
+    let out = go(Job::Copy { items: vec![a.clone()], dest: t.path().into(), clash: None });
+    assert_eq!(out.created, [fs::canonicalize(t.path()).unwrap().join("f (2).tar")]);
+    let out = go(Job::Move { items: vec![a.clone()], dest: t.path().into(), clash: None });
+    assert!(a.exists() && out.record.is_none());
+}
+
+#[test]
+fn a_folder_cannot_go_inside_itself_even_through_a_link() {
+    let t = dir();
+    let a = t.path().join("a");
+    fs::create_dir_all(a.join("b")).unwrap();
+    symlink(&a, t.path().join("l")).unwrap();
+    for dest in [a.clone(), a.join("b"), t.path().join("l/b")] {
+        for moving in [false, true] {
+            let (items, dest) = (vec![a.clone()], dest.clone());
+            let out = go(if moving { Job::Move { items, dest, clash: None } } else { Job::Copy { items, dest, clash: None } });
+            assert_eq!(out.errors.len(), 1);
+        }
+    }
+    assert_eq!(names(&a), ["b"]);
+}
+
+#[test]
+fn replace_refuses_the_folder_that_holds_the_source() {
+    let t = dir();
+    write(&t.path().join("x/x/keep"), "k");
+    let out = go(Job::Copy { items: vec![t.path().join("x/x")], dest: t.path().into(), clash: Some(Clash::Replace) });
+    assert_eq!(out.errors.len(), 1);
+    assert_eq!(read(&t.path().join("x/x/keep")), "k");
+}
+
+#[test]
+fn replace_refuses_a_hard_link_to_the_same_file() {
+    let t = dir();
+    let (a, d) = (t.path().join("f"), t.path().join("d"));
+    write(&a, "k");
+    fs::create_dir(&d).unwrap();
+    fs::hard_link(&a, d.join("f")).unwrap();
+    let out = go(Job::Move { items: vec![a.clone()], dest: d, clash: Some(Clash::Replace) });
+    assert_eq!((out.errors.len(), read(&a)), (1, "k".into()));
+}
+
+#[test]
+fn rename_never_replaces_and_rejects_bad_names() {
+    let t = dir();
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    write(&a, "1");
+    write(&b, "2");
+    for name in ["b", "", ".", "..", "x/y", "../up"] {
+        let out = go(Job::Rename { from: a.clone(), name: name.into() });
+        assert_eq!(out.errors.len(), 1, "{name:?}");
+    }
+    assert_eq!((read(&a), read(&b)), ("1".into(), "2".into()));
+    let out = go(Job::Rename { from: a.clone(), name: "c".into() });
+    go(Job::Undo(out.record.unwrap()));
+    assert_eq!(read(&a), "1");
+}
+
+#[test]
+fn undoing_a_move_will_not_replace_a_newer_file() {
+    let t = dir();
+    let (a, d) = (t.path().join("f"), t.path().join("d"));
+    write(&a, "mine");
+    fs::create_dir(&d).unwrap();
+    let rec = go(Job::Move { items: vec![a.clone()], dest: d.clone(), clash: None }).record.unwrap();
+    write(&a, "newer");
+    let out = go(Job::Undo(rec));
+    assert_eq!((out.errors.len(), read(&a), read(&d.join("f"))), (1, "newer".into(), "mine".into()));
+    fs::remove_file(&a).unwrap();
+    assert!(go(Job::Undo(out.record.unwrap())).errors.is_empty(), "a failed undo can be tried again");
+    assert_eq!(read(&a), "mine");
+}
+
+#[test]
+fn a_pipe_fails_cleanly_instead_of_hanging() {
+    let t = dir();
+    let (a, d) = (t.path().join("a"), t.path().join("d"));
+    write(&a.join("f"), "x");
+    fs::create_dir(&d).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(a.join("pipe")).status().unwrap().success());
+    let out = go(Job::Copy { items: vec![a], dest: d.clone(), clash: None });
+    assert_eq!(out.errors.len(), 1);
+    assert!(names(&d).is_empty());
+}
+
+#[test]
+fn cancelling_leaves_no_partial_copy() {
+    let t = dir();
+    let (a, d) = (t.path().join("a"), t.path().join("d"));
+    write(&a, "x");
+    fs::create_dir(&d).unwrap();
+    let p = Progress::default();
+    p.cancel();
+    let out = run(Job::Copy { items: vec![a], dest: d.clone(), clash: None }, &p);
+    assert!(out.cancelled && names(&d).is_empty());
+}
+
+/// /dev/shm is a different drive from the build folder on any normal Linux system.
+#[test]
+fn moves_to_another_drive_and_back() {
+    let Ok(far) = tempfile::tempdir_in("/dev/shm") else { return };
+    let t = dir();
+    let a = t.path().join("a");
+    write(&a.join("sub/f"), "data");
+    symlink("sub/f", a.join("l")).unwrap();
+    let out = go(Job::Move { items: vec![a.clone()], dest: far.path().into(), clash: None });
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert!(!a.exists());
+    assert_eq!(read(&far.path().join("a/l")), "data");
+    go(Job::Undo(out.record.unwrap()));
+    assert_eq!((read(&a.join("sub/f")), names(far.path()).len()), ("data".into(), 0));
+}
+
+#[test]
+fn a_changed_original_survives_a_move() {
+    let t = dir();
+    let f = t.path().join("f");
+    write(&f, "one");
+    let then = fs::symlink_metadata(&f).unwrap();
+    write(&f, "edited since");
+    assert!(remove_copied(vec![(f.clone(), then)]).is_err());
+    assert_eq!(read(&f), "edited since");
+}
+
+#[test]
+fn trash_and_undo() {
+    if !trash_sandbox() {
+        return;
+    }
+    let t = dir();
+    let (f, d, l) = (t.path().join("f ü%.txt"), t.path().join("d"), t.path().join("l"));
+    write(&f, "x");
+    write(&d.join("y"), "y");
+    symlink(&d, &l).unwrap();
+    let out = go(Job::Trash(vec![f.clone(), l.clone()]));
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert!(!exists(&f) && !exists(&l));
+    assert_eq!(read(&d.join("y")), "y", "trashing a link leaves its target");
+    go(Job::Undo(out.record.unwrap()));
+    assert_eq!((read(&f), fs::read_link(&l).unwrap()), ("x".into(), d));
+}
+
+#[test]
+fn trash_undo_restores_the_newest_of_the_same_name() {
+    if !trash_sandbox() {
+        return;
+    }
+    let t = dir();
+    let f = t.path().join("f");
+    write(&f, "first");
+    go(Job::Trash(vec![f.clone()]));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write(&f, "second");
+    let out = go(Job::Trash(vec![f.clone()]));
+    go(Job::Undo(out.record.unwrap()));
+    assert_eq!(read(&f), "second");
+}
+
+#[test]
+fn replace_can_be_undone() {
+    if !trash_sandbox() {
+        return;
+    }
+    let t = dir();
+    for moving in [false, true] {
+        let (a, d) = (t.path().join("f"), t.path().join(format!("d{moving}")));
+        write(&a, "new");
+        write(&d.join("f"), "old");
+        let (items, dest, clash) = (vec![a.clone()], d.clone(), Some(Clash::Replace));
+        let out = go(if moving { Job::Move { items, dest, clash } } else { Job::Copy { items, dest, clash } });
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!((read(&d.join("f")), a.exists()), ("new".into(), !moving));
+        let undone = go(Job::Undo(out.record.unwrap()));
+        assert!(undone.errors.is_empty(), "{:?}", undone.errors);
+        assert_eq!((read(&d.join("f")), read(&a)), ("old".into(), "new".into()));
+    }
+}
+
+#[test]
+fn stopping_drops_everything_queued() {
+    let t = dir();
+    let w = Worker::start(|| {});
+    w.progress.stop_all();
+    for n in ["a", "b", "c"] {
+        w.submit(Job::NewFile { dir: t.path().into(), name: n.into() });
+    }
+    assert!((0..3).all(|_| w.done.recv_timeout(std::time::Duration::from_secs(5)).unwrap().cancelled));
+    assert!(!w.busy() && names(t.path()).is_empty());
+}
