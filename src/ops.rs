@@ -26,12 +26,42 @@ pub enum Clash {
 
 #[derive(Clone, Debug)]
 pub enum Job {
-    Copy { items: Vec<PathBuf>, dest: PathBuf, clash: Option<Clash> },
-    Move { items: Vec<PathBuf>, dest: PathBuf, clash: Option<Clash> },
+    Copy {
+        items: Vec<PathBuf>,
+        dest: PathBuf,
+        clash: Option<Clash>,
+    },
+    Move {
+        items: Vec<PathBuf>,
+        dest: PathBuf,
+        clash: Option<Clash>,
+    },
     Trash(Vec<PathBuf>),
-    Rename { from: PathBuf, name: OsString },
-    NewFolder { dir: PathBuf, name: OsString },
-    NewFile { dir: PathBuf, name: OsString },
+    Rename {
+        from: PathBuf,
+        name: OsString,
+    },
+    RenameMany(Vec<(PathBuf, OsString)>),
+    /// Unpacks these parts of an archive, or all of it into a folder of its own.
+    Extract {
+        archive: PathBuf,
+        picks: Vec<PathBuf>,
+        dest: PathBuf,
+    },
+    /// Puts everything into a new ZIP file called this.
+    Compress {
+        items: Vec<PathBuf>,
+        dest: PathBuf,
+        name: OsString,
+    },
+    NewFolder {
+        dir: PathBuf,
+        name: OsString,
+    },
+    NewFile {
+        dir: PathBuf,
+        name: OsString,
+    },
     Undo(Record),
 }
 
@@ -88,7 +118,7 @@ impl Progress {
     pub fn stop_all(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
-    fn check(&self) -> io::Result<()> {
+    pub fn check(&self) -> io::Result<()> {
         if self.cancelled() { Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")) } else { Ok(()) }
     }
     fn cancelled(&self) -> bool {
@@ -162,6 +192,12 @@ fn describe(job: &Job, active: bool) -> String {
         Job::Rename { from, name } => {
             format!("{} \u{201c}{}\u{201d} to \u{201c}{}\u{201d}", verb("Renaming", "Renamed"), name_of(from), name.to_string_lossy())
         }
+        Job::RenameMany(items) => format!("{} {} items", verb("Renaming", "Renamed"), items.len()),
+        Job::Extract { archive, picks, dest } => {
+            let from = if picks.is_empty() { what(std::slice::from_ref(archive)) } else { format!("{} from {}", what(picks), name_of(archive)) };
+            format!("{} {from} to {}", verb("Unpacking", "Unpacked"), name_of(dest))
+        }
+        Job::Compress { items, name, .. } => format!("{} {} into {}", verb("Compressing", "Compressed"), what(items), name.to_string_lossy()),
         Job::NewFolder { name, .. } => format!("{} folder \u{201c}{}\u{201d}", verb("Creating", "Created"), name.to_string_lossy()),
         Job::NewFile { name, .. } => format!("{} file \u{201c}{}\u{201d}", verb("Creating", "Created"), name.to_string_lossy()),
         Job::Undo(r) => format!("{}: {}", verb("Undoing", "Undone"), r.label),
@@ -201,6 +237,9 @@ fn run_job(job: Job, p: &Progress) -> Outcome {
                 Err(e) => out.errors.push(e),
             }
         }
+        Job::RenameMany(items) => rename_many(items, p, &mut steps, &mut out),
+        Job::Extract { archive, picks, dest } => extract(&archive, &picks, &dest, p, &mut steps, &mut out),
+        Job::Compress { items, dest, name } => compress(&items, &dest, &name, p, &mut steps, &mut out),
         Job::NewFolder { dir, name } => create(&dir, &name, &mut out, &mut steps, |p| fs::create_dir(p)),
         Job::NewFile { dir, name } => {
             create(&dir, &name, &mut out, &mut steps, |p| OpenOptions::new().write(true).create_new(true).open(p).map(drop));
@@ -356,6 +395,182 @@ fn undo(record: Record, p: &Progress, out: &mut Outcome) {
     if !left.is_empty() {
         left.reverse();
         out.record = Some(Record { label: record.label, steps: left });
+    }
+}
+
+/// Renames many at once. Nothing is touched unless every new name is usable, and names can be swapped.
+fn rename_many(items: Vec<(PathBuf, OsString)>, p: &Progress, steps: &mut Vec<Step>, out: &mut Outcome) {
+    for ((from, _), problem) in items.iter().zip(crate::rename::problems(&items)) {
+        if let Some(problem) = problem {
+            out.errors.push(format!("\u{201c}{}\u{201d} wasn't renamed: the new name {problem}.", name_of(from)));
+        }
+    }
+    if !out.errors.is_empty() {
+        out.errors.push("Nothing was renamed.".into());
+        return;
+    }
+    // One folder at a time, the deepest first, or renaming a folder would lose what's inside it.
+    let mut folders: HashMap<PathBuf, Vec<(PathBuf, PathBuf)>> = HashMap::new();
+    for (from, name) in items {
+        let to = from.with_file_name(name);
+        if from != to {
+            folders.entry(from.parent().unwrap_or(Path::new("/")).into()).or_default().push((from, to));
+        }
+    }
+    let mut folders: Vec<_> = folders.into_iter().collect();
+    folders.sort_by_key(|(d, _)| std::cmp::Reverse(d.components().count()));
+    for (_, mut list) in folders {
+        if p.cancelled() {
+            out.cancelled = true;
+            return;
+        }
+        let sources: BTreeSet<PathBuf> = list.iter().map(|(f, _)| f.clone()).collect();
+        // Anything whose new name is still in use steps aside first.
+        let aside = list.iter().any(|(_, to)| sources.contains(to));
+        let mut waiting = vec![];
+        if aside {
+            for (from, _) in &mut list {
+                match unfinished(from).and_then(|tmp| rename_new(from, &tmp).map(|()| tmp)) {
+                    Ok(tmp) => {
+                        steps.push(Step::Moved { from: from.clone(), to: tmp.clone() });
+                        waiting.push(std::mem::replace(from, tmp));
+                    }
+                    Err(e) => {
+                        out.errors.push(explain(from, &e));
+                        put_back(&waiting, steps, out);
+                        return;
+                    }
+                }
+            }
+        }
+        for (from, to) in list {
+            match rename_new(&from, &to) {
+                Ok(()) => {
+                    out.created.push(to.clone());
+                    steps.push(Step::Moved { from, to });
+                }
+                Err(e) => {
+                    out.errors.push(explain(&to, &e));
+                    put_back(&waiting, steps, out);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Gives items that stepped aside their old names again.
+fn put_back(waiting: &[PathBuf], steps: &mut Vec<Step>, out: &mut Outcome) {
+    for old in waiting.iter().rev() {
+        let Some(i) = steps.iter().rposition(|s| matches!(s, Step::Moved { from, .. } if from == old)) else { continue };
+        let Step::Moved { to: tmp, .. } = steps[i].clone() else { continue };
+        // Already has its new name.
+        if steps.iter().any(|s| matches!(s, Step::Moved { from, .. } if *from == tmp)) {
+            continue;
+        }
+        match rename_new(&tmp, old) {
+            Ok(()) => {
+                steps.remove(i);
+            }
+            Err(e) => out.errors.push(format!("{} is now called {}: {e}", name_of(old), name_of(&tmp))),
+        }
+    }
+}
+
+fn extract(archive: &Path, picks: &[PathBuf], dest: &Path, p: &Progress, steps: &mut Vec<Step>, out: &mut Outcome) {
+    let mut work = || -> io::Result<()> {
+        let dest = fs::canonicalize(dest)?;
+        let tmp = unfinished(&dest.join("x"))?;
+        fs::create_dir(&tmp)?;
+        let result = crate::archive::unpack(archive, picks, &tmp, p).and_then(|left_out| {
+            out.errors.extend(left_out);
+            let mut ready = vec![];
+            if picks.is_empty() {
+                let top: Vec<PathBuf> = fs::read_dir(&tmp)?.map(|e| Ok(e?.path())).collect::<io::Result<_>>()?;
+                match &top[..] {
+                    [] if out.errors.is_empty() => return Err(io::Error::other("there's nothing in it")),
+                    [] => return Ok(()),
+                    // Already in one folder, so another around it would only be in the way.
+                    [one] => ready.push((one.clone(), one.file_name().unwrap().to_owned())),
+                    _ => {
+                        let name = name_of(archive);
+                        ready.push((tmp.clone(), crate::archive::stem(&name).unwrap_or(&name).into()));
+                    }
+                }
+            } else {
+                let inside = |p: &Path| p.ancestors().skip(1).any(|a| picks.iter().any(|q| q == a));
+                for pick in picks.iter().filter(|p| exists(&tmp.join(p)) && !inside(p)) {
+                    ready.push((tmp.join(pick), pick.file_name().unwrap_or_default().into()));
+                }
+            }
+            for (from, name) in ready {
+                let to = place(&from, &dest, &name)?;
+                out.created.push(to.clone());
+                steps.push(Step::Created(to));
+            }
+            Ok(())
+        });
+        discard(&tmp, p);
+        result
+    };
+    match work() {
+        Err(_) if p.cancelled() => out.cancelled = true,
+        Err(e) => out.errors.push(format!("{} couldn't be unpacked: {}", name_of(archive), reason(&e))),
+        Ok(()) => {}
+    }
+}
+
+/// Moves something finished into `dest` under this name, or the next free one like it.
+fn place(from: &Path, dest: &Path, name: &OsStr) -> io::Result<PathBuf> {
+    let meta = fs::symlink_metadata(from)?;
+    // A read-only folder can't be moved to another one, so unlock it for a moment.
+    let locked = meta.is_dir() && meta.mode() & 0o200 == 0;
+    if locked {
+        fs::set_permissions(from, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut to = dest.join(name);
+    loop {
+        match rename_new(from, &to) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => to = free_name(dest, name, meta.is_dir())?,
+            Err(e) => return Err(e),
+            Ok(()) => break,
+        }
+    }
+    if locked {
+        let _ = fs::set_permissions(&to, meta.permissions());
+    }
+    Ok(to)
+}
+
+fn compress(items: &[PathBuf], dest: &Path, name: &OsStr, p: &Progress, steps: &mut Vec<Step>, out: &mut Outcome) {
+    p.total.store(items.iter().map(|i| tree_size(i, p)).sum(), Ordering::Relaxed);
+    let mut work = || -> io::Result<()> {
+        let dest = fs::canonicalize(dest)?;
+        let tmp = unfinished(&dest.join("x"))?;
+        let result = crate::archive::pack(items, &tmp, p).and_then(|left_out| {
+            out.errors.extend(left_out);
+            place(&tmp, &dest, name)
+        });
+        if result.is_err() {
+            discard(&tmp, p);
+        }
+        let to = result?;
+        out.created.push(to.clone());
+        steps.push(Step::Created(to));
+        Ok(())
+    };
+    match work() {
+        Err(_) if p.cancelled() => out.cancelled = true,
+        Err(e) => out.errors.push(format!("{} couldn't be made: {}", name.to_string_lossy(), reason(&e))),
+        Ok(()) => {}
+    }
+}
+
+fn reason(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::StorageFull => "there isn't enough room on the drive".into(),
+        io::ErrorKind::PermissionDenied => "you don't have permission".into(),
+        _ => e.to_string(),
     }
 }
 
@@ -597,12 +812,15 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// A free temporary name next to `target`.
+fn unfinished(target: &Path) -> io::Result<PathBuf> {
+    let tmp = target.with_file_name(format!(".stowage-{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    if exists(&tmp) { Err(io::ErrorKind::AlreadyExists.into()) } else { Ok(tmp) }
+}
+
 /// Copies `src` next to `target` under a temporary name.
 fn stage(src: &Path, target: &Path, moving: bool, p: &Progress) -> io::Result<(PathBuf, Copied)> {
-    let tmp = target.with_file_name(format!(".stowage-{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    if exists(&tmp) {
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
+    let tmp = unfinished(target)?;
     let mut copied = vec![];
     let dev = fs::symlink_metadata(src)?.dev();
     match copy_tree(src, &tmp, moving.then_some(dev), &mut copied, p) {

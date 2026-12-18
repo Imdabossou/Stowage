@@ -1,4 +1,5 @@
 mod app;
+mod archive;
 mod clipboard;
 mod config;
 mod desktop;
@@ -10,6 +11,7 @@ mod layout;
 mod listing;
 mod ops;
 mod preview;
+mod rename;
 mod search;
 mod system_accent;
 mod tab;

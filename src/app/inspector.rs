@@ -6,7 +6,7 @@ use crate::preview::Body;
 /// Holding an arrow key shouldn't read every file it passes.
 const PAUSE: Duration = Duration::from_millis(70);
 /// Room for the details, the same for every file so they don't jump around.
-const DETAILS: f32 = 205.0;
+const DETAILS: f32 = 245.0;
 
 impl App {
     pub(super) fn inspector(&mut self, ui: &mut egui::Ui) {

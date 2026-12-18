@@ -48,8 +48,8 @@ impl Preview {
         let stop = Arc::new(AtomicBool::new(false));
         let (p, s) = (path.clone(), stop.clone());
         std::thread::spawn(move || {
-            let (body, details) = read(&p, &kind, hidden);
-            let folder = matches!(body, Body::Folder(_));
+            let (body, details) = read(&p, &kind, hidden, &s);
+            let folder = p.is_dir();
             if tx.send(Part::Start(body, details)).is_err() {
                 return;
             }
@@ -102,7 +102,7 @@ pub fn add_up(dir: &Path, stop: &AtomicBool, each: &mut dyn FnMut(u64)) {
     }
 }
 
-fn read(path: &Path, kind: &str, hidden: bool) -> (Body, Vec<(&'static str, String)>) {
+fn read(path: &Path, kind: &str, hidden: bool, stop: &AtomicBool) -> (Body, Vec<(&'static str, String)>) {
     let details = details(path, kind);
     let Ok(m) = fs::metadata(path) else { return (Body::Nothing, details) };
     if m.is_dir() {
@@ -118,6 +118,16 @@ fn read(path: &Path, kind: &str, hidden: bool) -> (Body, Vec<(&'static str, Stri
     }
     if crate::thumbs::possible(kind) {
         return (Body::Picture, details);
+    }
+    if crate::archive::stem(&path.to_string_lossy()).is_some() {
+        let list = crate::archive::list(path, stop).unwrap_or_default();
+        let files = list.iter().filter(|i| !i.is_dir);
+        let sum = format!("{} files, {}", files.clone().count(), fmt_size(files.map(|i| i.size).sum()));
+        let mut details = details;
+        details.insert(0, ("Contains", sum));
+        let show =
+            |i: crate::archive::Item| Entry { text: listing::display(&i.path), is_dir: i.is_dir, size: i.size, rel: i.path, ..Default::default() };
+        return (Body::Folder(list.into_iter().take(500).map(show).collect()), details);
     }
     let mut b = vec![];
     if fs::File::open(path).and_then(|f| f.take(TEXT as u64).read_to_end(&mut b)).is_err() {

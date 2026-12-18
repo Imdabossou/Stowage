@@ -47,7 +47,7 @@ impl App {
 
     pub(super) fn place_row(&mut self, ui: &mut egui::Ui, p: &Place, here: bool, pinned: bool, device: Option<&str>) {
         let pal = palette(ui);
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), self.config.style.row), Sense::click());
         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, here, &p.name));
         if here || r.hovered() {
             ui.painter().rect_filled(rect, 6.0, if here { pal.accent.gamma_multiply(0.22) } else { pal.track });
@@ -79,7 +79,7 @@ impl App {
     /// A drive that's plugged in but not in use yet.
     fn spare_row(&mut self, ui: &mut egui::Ui, d: &drives::Drive) {
         let pal = palette(ui);
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), self.config.style.row), Sense::click());
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &d.name));
         if r.hovered() {
             ui.painter().rect_filled(rect, 6.0, pal.track);
@@ -117,7 +117,9 @@ impl App {
                 }
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let (msg, error) = if busy {
+                let (msg, error) = if !self.begun.is_empty() {
+                    (format!("{} … press the next key", keys::show(&self.begun)), false)
+                } else if busy {
                     let mut s = p.label.lock().unwrap().clone();
                     if total > 0 {
                         s.push_str(&format!("   {} of {}", fmt_size(done.min(total)), fmt_size(total)));
@@ -126,7 +128,7 @@ impl App {
                 } else {
                     self.message.clone()
                 };
-                let red = if ui.visuals().dark_mode { Color32::from_rgb(0xec, 0x64, 0x5e) } else { Color32::from_rgb(0xc0, 0x26, 0x24) };
+                let red = theme::red(ui);
                 ui.add(egui::Label::new(RichText::new(&msg).color(if error { red } else { pal.weak })).truncate());
             });
         });

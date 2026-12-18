@@ -378,3 +378,126 @@ fn replacing_with_two_of_the_same_name_keeps_both() {
     go(Job::Undo(out.record.unwrap()));
     assert_eq!((names(&d), read(&d.join("f"))), (vec!["f".into()], "old".into()));
 }
+
+#[test]
+fn renames_many_even_when_names_are_swapped() {
+    let t = dir();
+    for n in ["a", "b", "c"] {
+        write(&t.path().join(n), n);
+    }
+    write(&t.path().join("d/inside"), "i");
+    let p = |n: &str| t.path().join(n);
+    let out = go(Job::RenameMany(vec![
+        (p("a"), "b".into()),
+        (p("b"), "a".into()),
+        (p("c"), "x".into()),
+        (p("d"), "e".into()),
+        (p("d/inside"), "in".into()),
+    ]));
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(
+        (names(t.path()), read(&p("a")), read(&p("b")), read(&p("e/in"))),
+        (vec!["a".into(), "b".into(), "e".into(), "x".into()], "b".into(), "a".into(), "i".into())
+    );
+    let out = go(Job::Undo(out.record.unwrap()));
+    assert!(out.errors.is_empty() && out.record.is_none(), "{:?}", out.errors);
+    assert_eq!(
+        (names(t.path()), read(&p("a")), read(&p("d/inside"))),
+        (vec!["a".into(), "b".into(), "c".into(), "d".into()], "a".into(), "i".into())
+    );
+}
+
+#[test]
+fn renaming_many_does_nothing_if_one_name_is_taken() {
+    let t = dir();
+    for n in ["a", "b", "taken"] {
+        write(&t.path().join(n), n);
+    }
+    let p = |n: &str| t.path().join(n);
+    let out = go(Job::RenameMany(vec![(p("a"), "z".into()), (p("b"), "taken".into())]));
+    assert!(out.record.is_none() && !out.errors.is_empty());
+    assert_eq!((names(t.path()), read(&p("taken"))), (vec!["a".into(), "b".into(), "taken".into()], "taken".into()));
+}
+
+#[test]
+fn zips_and_unzips() {
+    let t = dir();
+    let (a, b) = (t.path().join("a"), t.path().join("b"));
+    write(&a.join("sub/x.txt"), &"hello ".repeat(100_000));
+    write(&a.join("run"), "#!");
+    fs::set_permissions(a.join("run"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir(a.join("empty")).unwrap();
+    symlink("sub", a.join("link")).unwrap();
+    fs::create_dir(&b).unwrap();
+    let out = go(Job::Compress { items: vec![a.clone()], dest: b.clone(), name: "a.zip".into() });
+    assert!(out.errors.is_empty() && out.created == [b.join("a.zip")], "{:?}", out.errors);
+    assert!(fs::metadata(b.join("a.zip")).unwrap().len() < 20_000);
+    for want in ["a", "a (2)"] {
+        let out = go(Job::Extract { archive: b.join("a.zip"), picks: vec![], dest: b.clone() });
+        assert!(out.errors.is_empty() && out.created == [b.join(want)], "{:?}", out.errors);
+    }
+    assert_eq!(read(&b.join("a/sub/x.txt")), "hello ".repeat(100_000));
+    assert_eq!(fs::read_link(b.join("a/link")).unwrap(), Path::new("sub"));
+    assert!(fs::metadata(b.join("a/run")).unwrap().mode() & 0o100 != 0 && b.join("a/empty").is_dir());
+    let time = |p: &Path| fs::metadata(p.join("run")).unwrap().mtime();
+    assert!((time(&a) - time(&b.join("a"))).abs() < 2);
+    let out = go(Job::Extract { archive: b.join("a.zip"), picks: vec!["a/sub/x.txt".into(), "a/empty".into()], dest: b.clone() });
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(names(&b), ["a", "a (2)", "a.zip", "empty", "x.txt"]);
+}
+
+#[test]
+fn other_archives_unpack_too() {
+    let t = dir();
+    write(&t.path().join("one [x] *.txt"), "1");
+    write(&t.path().join("d/two"), "2");
+    fs::set_permissions(t.path().join("d"), fs::Permissions::from_mode(0o555)).unwrap();
+    let made = std::process::Command::new("bsdtar").args(["-czf", "t.tar.gz", "./one [x] *.txt", "./d"]).current_dir(t.path()).status();
+    if !made.is_ok_and(|s| s.success()) {
+        return eprintln!("skipped: bsdtar isn't installed");
+    }
+    let tar = t.path().join("t.tar.gz");
+    let list = crate::archive::list(&tar, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        list.iter().map(|i| (i.path.to_str().unwrap(), i.is_dir, i.size)).collect::<Vec<_>>(),
+        [("one [x] *.txt", false, 1), ("d", true, 0), ("d/two", false, 1)]
+    );
+    let b = t.path().join("b");
+    fs::create_dir(&b).unwrap();
+    let out = go(Job::Extract { archive: tar.clone(), picks: vec![], dest: b.clone() });
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!((names(&b), names(&b.join("t"))), (vec!["t".into()], vec!["d".into(), "one [x] *.txt".into()]));
+    let out = go(Job::Extract { archive: tar, picks: vec!["one [x] *.txt".into(), "d".into()], dest: b.clone() });
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(names(&b), ["d", "one [x] *.txt", "t"]);
+    for d in ["d", "b/d", "b/t/d"] {
+        fs::set_permissions(t.path().join(d), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn a_hostile_or_damaged_zip_does_no_harm() {
+    use std::io::Write;
+    let t = dir();
+    let b = t.path().join("b");
+    fs::create_dir(&b).unwrap();
+    let zip = t.path().join("bad.zip");
+    let mut z = zip::ZipWriter::new(File::create(&zip).unwrap());
+    let how = zip::write::SimpleFileOptions::default();
+    z.add_symlink("out", "..", how).unwrap();
+    for n in ["../escaped", "out/through", "fine"] {
+        z.start_file(n, how).unwrap();
+        z.write_all(b"x").unwrap();
+    }
+    z.finish().unwrap();
+    let out = go(Job::Extract { archive: zip.clone(), picks: vec![], dest: b.clone() });
+    assert!(!out.errors.is_empty());
+    assert_eq!(names(t.path()), ["b", "bad.zip"], "nothing outside the folder");
+    assert!(names(&b).iter().all(|n| !n.contains(".part")), "{:?}", names(&b));
+    let bytes = fs::read(&zip).unwrap();
+    fs::write(&zip, &bytes[..bytes.len() / 2]).unwrap();
+    let before = names(&b);
+    let out = go(Job::Extract { archive: zip, picks: vec![], dest: b.clone() });
+    assert!(out.record.is_none() && !out.errors.is_empty());
+    assert_eq!(names(&b), before);
+}

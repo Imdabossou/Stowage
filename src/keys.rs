@@ -29,6 +29,8 @@ actions! {
     OpenWith "Open with another program" "Ctrl+Enter"
     NewTab "New tab" "Ctrl+T"
     CloseTab "Close tab" "Ctrl+W"
+    ReopenTab "Reopen closed tab" "Ctrl+Shift+T"
+    FindTab "Find a tab" "Ctrl+E"
     NextTab "Next tab" "Ctrl+Tab"
     PrevTab "Previous tab" "Ctrl+Shift+Tab"
     SplitRight "Split pane to the right" "Ctrl+D"
@@ -37,6 +39,9 @@ actions! {
     NewFolder "New folder" "Ctrl+Shift+N"
     NewFile "New empty file" "Ctrl+N"
     Rename "Rename" "F2"
+    LookInside "Look inside the archive" ""
+    Extract "Unpack here" ""
+    Compress "Compress to ZIP" ""
     Trash "Move to Trash" "Delete"
     Undo "Undo" "Ctrl+Z"
     CopyOther "Copy to the next pane" "Ctrl+Shift+C"
@@ -55,6 +60,8 @@ actions! {
     Preview "Show or hide the preview" "F3"
     Pin "Pin or unpin this folder" "Ctrl+B"
     Terminal "Open a terminal here" "F4"
+    Layouts "Open a saved layout" ""
+    SaveLayout "Save these panes and tabs as a layout" ""
     Settings "Settings" "Ctrl+Comma"
 }
 
@@ -82,6 +89,11 @@ impl Shortcut {
         Some(out)
     }
 
+    /// Ctrl, Shift and so on arrive as key presses of their own, which never mean anything here.
+    pub fn is_modifier(key: Key) -> bool {
+        ["Shift", "Control", "Alt", "Super"].iter().any(|m| key.name().starts_with(m))
+    }
+
     pub fn from_press(key: Key, m: Modifiers) -> Shortcut {
         // Plus is above the equals sign on many keyboards, so take either, with or without Shift.
         let plus = m.ctrl && matches!(key, Key::Plus | Key::Equals);
@@ -107,45 +119,82 @@ impl std::fmt::Display for Shortcut {
     }
 }
 
+/// One or more presses in a row, like `Ctrl+K Ctrl+S`.
+pub type Presses = Vec<Shortcut>;
+
+pub fn parse(s: &str) -> Option<Presses> {
+    s.split(' ').map(Shortcut::parse).collect()
+}
+
+pub fn show(p: &[Shortcut]) -> String {
+    p.iter().map(Shortcut::to_string).collect::<Vec<_>>().join(" ")
+}
+
 /// Only the changes from the defaults are saved. An empty string means no shortcut.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct Keys(BTreeMap<String, String>);
 
 impl Keys {
-    pub fn get(&self, a: Action) -> Option<Shortcut> {
-        Shortcut::parse(self.0.get(a.id()).map_or(a.default_key(), String::as_str))
+    pub fn get(&self, a: Action) -> Option<Presses> {
+        parse(self.0.get(a.id()).map_or(a.default_key(), String::as_str))
     }
 
     pub fn text(&self, a: Action) -> String {
-        self.get(a).map(|s| s.to_string()).unwrap_or_default()
+        self.get(a).map(|s| show(&s)).unwrap_or_default()
     }
 
-    /// Gives `a` this shortcut, taking it from whatever had it.
-    pub fn set(&mut self, a: Action, s: Shortcut) -> Option<Action> {
-        let old = Action::ALL.iter().copied().find(|&o| o != a && self.get(o) == Some(s));
-        if let Some(o) = old {
-            self.0.insert(o.id().into(), String::new());
+    /// Gives `a` this shortcut. Commands whose own one could then no longer be told apart lose theirs.
+    pub fn set(&mut self, a: Action, s: &[Shortcut]) -> Vec<Action> {
+        let same = |o: &Presses| o.starts_with(s) || s.starts_with(o);
+        let lost: Vec<_> = Action::ALL.iter().copied().filter(|&o| o != a && self.get(o).is_some_and(|o| same(&o))).collect();
+        for o in &lost {
+            self.remove(*o);
         }
-        self.0.insert(a.id().into(), s.to_string());
-        old
+        self.0.insert(a.id().into(), show(s));
+        lost
+    }
+
+    pub fn remove(&mut self, a: Action) {
+        self.0.insert(a.id().into(), String::new());
     }
 
     pub fn reset(&mut self) {
         self.0.clear();
     }
 
-    /// Takes the shortcuts pressed this frame out of `events`.
-    pub fn take(&self, events: &mut Vec<Event>, typing: bool) -> Vec<Action> {
+    /// Takes the shortcuts pressed this frame out of `events`. `begun` is a longer one that isn't finished yet.
+    pub fn take(&self, events: &mut Vec<Event>, typing: bool, begun: &mut Presses) -> Vec<Action> {
         let mut out = vec![];
+        let mut swallow = false;
         events.retain(|e| {
+            if matches!(e, Event::Text(_)) && (swallow || !begun.is_empty()) {
+                return false;
+            }
             let Event::Key { key, pressed: true, modifiers, repeat, .. } = e else { return true };
+            if Shortcut::is_modifier(*key) {
+                return true;
+            }
             let s = Shortcut::from_press(*key, *modifiers);
+            if !begun.is_empty() {
+                if *repeat {
+                    return false;
+                }
+                swallow = true;
+                begun.push(s);
+                if let Some(a) = Action::ALL.iter().copied().find(|&a| self.get(a).as_ref() == Some(begun)) {
+                    out.push(a);
+                    begun.clear();
+                } else if !self.begins(begun) {
+                    begun.clear();
+                }
+                return false;
+            }
             // These edit text while a text box is in use.
             if typing && (s.key == Key::Delete || (s.ctrl && !s.alt && !s.shift && matches!(s.key, Key::A | Key::Z))) {
                 return true;
             }
-            match Action::ALL.iter().copied().find(|&a| self.get(a) == Some(s)) {
+            match Action::ALL.iter().copied().find(|&a| self.get(a).as_deref() == Some(&[s])) {
                 Some(a) => {
                     // Holding a key down must not delete, undo or create again and again.
                     if !repeat || matches!(a, Action::NextTab | Action::PrevTab) {
@@ -153,10 +202,19 @@ impl Keys {
                     }
                     false
                 }
+                None if !repeat && self.begins(&[s]) => {
+                    begun.push(s);
+                    false
+                }
                 None => true,
             }
         });
         out
+    }
+
+    /// Whether some longer shortcut starts like this.
+    fn begins(&self, s: &[Shortcut]) -> bool {
+        Action::ALL.iter().any(|&a| self.get(a).is_some_and(|k| k.len() > s.len() && k.starts_with(s)))
     }
 }
 
@@ -179,15 +237,40 @@ mod tests {
     fn holding_a_key_runs_its_command_once() {
         let press = |repeat| Event::Key { key: Key::Delete, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE };
         let mut events = vec![press(false), press(true), press(true)];
-        assert_eq!(Keys::default().take(&mut events, false), [Action::Trash]);
+        assert_eq!(Keys::default().take(&mut events, false, &mut vec![]), [Action::Trash]);
         assert!(events.is_empty());
     }
 
     #[test]
     fn rebinding_takes_the_key_from_its_old_command() {
         let mut k = Keys::default();
-        let s = Shortcut::parse("Ctrl+T").unwrap();
-        assert_eq!(k.set(Action::Rename, s), Some(Action::NewTab));
+        let s = parse("Ctrl+T").unwrap();
+        assert_eq!(k.set(Action::Rename, &s), [Action::NewTab]);
         assert_eq!((k.get(Action::Rename), k.get(Action::NewTab)), (Some(s), None));
+    }
+
+    #[test]
+    fn presses_in_a_row() {
+        let mut k = Keys::default();
+        let set = |k: &mut Keys, a, s: &str| k.set(a, &parse(s).unwrap());
+        assert_eq!(set(&mut k, Action::Rename, "Ctrl+K R"), []);
+        assert_eq!(set(&mut k, Action::Trash, "Ctrl+K Ctrl+K"), []);
+        assert_eq!(k.text(Action::Rename), "Ctrl+K R");
+        let press = |key, ctrl| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: if ctrl { Modifiers::CTRL } else { Modifiers::NONE },
+        };
+        let mut begun = vec![];
+        let mut events = vec![press(Key::K, true)];
+        assert_eq!((k.take(&mut events, false, &mut begun), events.len(), begun.len()), (vec![], 0, 1));
+        let mut events = vec![press(Key::ControlLeft, true), press(Key::R, false), Event::Text("r".into())];
+        assert_eq!((k.take(&mut events, false, &mut begun), events.len(), begun.len()), (vec![Action::Rename], 1, 0));
+        let mut events = vec![press(Key::K, true), press(Key::X, false), Event::Text("x".into())];
+        assert_eq!((k.take(&mut events, false, &mut begun), events.len(), begun.len()), (vec![], 0, 0));
+        // A shorter one would always win, so both longer ones have to go.
+        assert_eq!(set(&mut k, Action::NewTab, "Ctrl+K"), [Action::Rename, Action::Trash]);
     }
 }

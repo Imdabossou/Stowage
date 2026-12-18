@@ -11,7 +11,8 @@ impl App {
             Dialog::Drop { files, dest, at, run } => self.drop_dialog(ctx, files, dest, *at, *run),
             Dialog::OpenWith { .. } => self.open_with_dialog(ctx, &mut d),
             Dialog::Palette { .. } => self.palette_dialog(ctx, &mut d),
-            Dialog::Settings { recording, note } => self.settings_dialog(ctx, recording, note),
+            Dialog::Bulk(b) => self.bulk_dialog(ctx, b),
+            Dialog::Settings { page, recording, note } => self.settings_dialog(ctx, page, recording, note),
             Dialog::Errors(list) => {
                 modal(ctx, "errors", 520.0, |ui| {
                     ui.heading("Some items had a problem");
@@ -60,6 +61,7 @@ impl App {
             Naming::Rename(_) => ("Rename", "Rename"),
             Naming::Folder(_) => ("New folder", "Create"),
             Naming::File(_) => ("New file", "Create"),
+            Naming::Layout => ("Save this layout", "Save"),
         };
         let problem = crate::ops::check_name(text.as_ref()).err();
         let done = modal(ctx, "name", 420.0, |ui| {
@@ -70,7 +72,7 @@ impl App {
                 // Select the name without its extension, ready to be typed over.
                 let end = text
                     .rfind('.')
-                    .filter(|&i| i > 0 && !matches!(what, Naming::Folder(_)))
+                    .filter(|&i| i > 0 && !matches!(what, Naming::Folder(_) | Naming::Layout))
                     .map_or(text.chars().count(), |i| text[..i].chars().count());
                 use egui::text::{CCursor, CCursorRange};
                 edit.state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(end))));
@@ -78,10 +80,14 @@ impl App {
             }
             let enter = edit.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             // Always takes up the same space, so the buttons stay put.
-            ui.add_sized(
-                [ui.available_width(), 34.0],
-                egui::Label::new(RichText::new(if text.is_empty() { "" } else { problem.as_deref().unwrap_or("") }).small().weak()).wrap(),
-            );
+            let taken = matches!(what, Naming::Layout) && self.config.layouts.contains_key(text);
+            let note = match &problem {
+                _ if text.is_empty() => "",
+                Some(p) => p,
+                None if taken => "This replaces the layout with that name.",
+                None => "",
+            };
+            ui.add_sized([ui.available_width(), 34.0], egui::Label::new(RichText::new(note).small().weak()).wrap());
             ui.horizontal(|ui| {
                 let ok = ui.add_enabled(problem.is_none(), egui::Button::new(button)).clicked();
                 if ui.button("Cancel").clicked() {
@@ -98,6 +104,11 @@ impl App {
                 Naming::Rename(from) if from.file_name().is_some_and(|n| n.to_string_lossy() == *text) => {}
                 Naming::Rename(from) => self.worker.submit(Job::Rename { from: from.clone(), name }),
                 Naming::Folder(dir) => self.worker.submit(Job::NewFolder { dir: dir.clone(), name }),
+                Naming::Layout => {
+                    self.say(format!("Saved the layout \u{201c}{text}\u{201d}."));
+                    let now = self.arrangement();
+                    self.config.layouts.insert(text.clone(), now);
+                }
                 Naming::File(dir) => self.worker.submit(Job::NewFile { dir: dir.clone(), name }),
             }
         }
@@ -242,9 +253,13 @@ impl App {
         enum Item {
             Do(Action),
             Go(PathBuf),
+            Tab(u64, u64),
+            NewTab(PathBuf),
+            Layout(String),
+            Launch(desktop::Program),
         }
-        let Dialog::Palette { query, pick, path, fresh, folder, inside, loading } = d else { return false };
-        let typed_path = query.starts_with('/') || query.starts_with('~');
+        let Dialog::Palette { query, pick, find, fresh, files, programs, folder, inside, loading } = d else { return false };
+        let typed_path = matches!(find, Find::All | Find::Path) && (query.starts_with('/') || query.starts_with('~'));
         let mut items: Vec<(i32, String, String, Item)> = vec![];
         if typed_path {
             let full = match query.strip_prefix('~') {
@@ -278,9 +293,45 @@ impl App {
                 }
             }
         } else {
-            for &a in Action::ALL.iter().filter(|a| **a != Action::Palette) {
-                if let Some(s) = score(query, a.label()) {
-                    items.push((s + 40, a.label().into(), self.config.keys.text(a), Item::Do(a)));
+            let all = matches!(find, Find::All | Find::Path);
+            for (name, p) in programs.iter().filter(|_| all) {
+                if let Some(s) = score(query, name) {
+                    items.push((s + 30, name.clone(), count(files.len(), "item"), Item::Launch(p.clone())));
+                }
+            }
+            for &a in Action::ALL.iter().filter(|a| all && **a != Action::Palette) {
+                let other = self.config.aliases.get(a.id()).map_or("", String::as_str);
+                // Typing a command's own short name in full always finds it first.
+                let exact = !query.is_empty() && other.eq_ignore_ascii_case(query.trim());
+                let best = score(query, a.label()).max(if other.is_empty() { None } else { score(query, other) });
+                if let Some(s) = if exact { Some(1 << 20) } else { best } {
+                    let name = if other.is_empty() { a.label().into() } else { format!("{} ({other})", a.label()) };
+                    items.push((s + 40, name, self.config.keys.text(a), Item::Do(a)));
+                }
+            }
+            if *find == Find::Tabs || (all && !query.is_empty()) {
+                let nearly = if all { 20 } else { 100 };
+                for (id, t) in self.panes.iter().flat_map(|(id, p)| p.tabs.iter().map(move |t| (*id, t))) {
+                    let place = listing::display(&t.dir);
+                    if let Some(s) = score(query, &place) {
+                        items.push((s + nearly, if all { format!("Tab: {}", t.title()) } else { t.title() }, place, Item::Tab(id, t.id)));
+                    }
+                }
+            }
+            if *find == Find::Tabs {
+                let mut seen = HashSet::new();
+                for d in self.config.closed.iter().rev().filter(|d| seen.insert(*d)) {
+                    let place = listing::display(d);
+                    if let Some(s) = score(query, &place) {
+                        let name = d.file_name().map_or("/".into(), |n| listing::display(Path::new(n)));
+                        items.push((s, format!("Closed: {name}"), place, Item::NewTab(d.clone())));
+                    }
+                }
+            }
+            for name in self.config.layouts.keys().filter(|_| *find == Find::Layouts || (all && !query.is_empty())) {
+                if let Some(s) = score(query, name) {
+                    let shown = if all { format!("Layout: {name}") } else { name.clone() };
+                    items.push((s + 20, shown, String::new(), Item::Layout(name.clone())));
                 }
             }
             let places: Vec<PathBuf> = {
@@ -288,7 +339,7 @@ impl App {
                 w.places.iter().chain(&w.drives).map(|p| p.path.clone()).collect()
             };
             let mut seen = std::collections::HashSet::new();
-            for p in self.config.recent.iter().chain(&self.config.pins).chain(&places).filter(|p| seen.insert(*p)) {
+            for p in self.config.recent.iter().chain(&self.config.pins).chain(&places).filter(|p| all && seen.insert(*p)) {
                 let shown = listing::display(p);
                 if let Some(s) = score(query, &shown) {
                     let name = p.file_name().map_or("/".into(), |n| listing::display(Path::new(n)));
@@ -320,7 +371,12 @@ impl App {
             let pal = palette(ui);
             let mut edit = egui::TextEdit::singleline(query)
                 .id(egui::Id::unique("palette-box"))
-                .hint_text(if *path { "Type a path. Tab completes it." } else { "Type a command, a folder, or a path starting with / or ~" })
+                .hint_text(match find {
+                    Find::All => "Type a command, a folder, or a path starting with / or ~",
+                    Find::Path => "Type a path. Tab completes it.",
+                    Find::Tabs => "Find an open or closed tab",
+                    Find::Layouts => "Find a saved layout",
+                })
                 .desired_width(f32::INFINITY)
                 .lock_focus(true)
                 .show(ui);
@@ -347,7 +403,7 @@ impl App {
                         if i == *pick && moved {
                             r.scroll_to_me(None);
                         }
-                        if matches!(item, Item::Go(_)) {
+                        if matches!(item, Item::Go(_) | Item::Tab(..) | Item::NewTab(_)) {
                             folder_icon(ui.painter(), pos2(rect.left() + 15.0, rect.center().y), pal.accent, false);
                         }
                         let used = text(ui.painter(), pos2(rect.left() + 30.0, rect.center().y), width * 0.55, name, 14.0, pal.text);
@@ -369,101 +425,16 @@ impl App {
             match items.swap_remove(i).3 {
                 Item::Do(a) => self.run(a, ctx),
                 Item::Go(p) => self.go(p),
+                Item::Tab(pane, tab) => self.show_tab(pane, tab),
+                Item::NewTab(d) => {
+                    self.config.closed.retain(|c| *c != d);
+                    self.new_tab(d, ctx);
+                }
+                Item::Layout(name) => self.todo.push(Todo::Layout(name)),
+                Item::Launch(p) => self.todo.push(Todo::Launch(p, files.clone())),
             }
             return false;
         }
         !m.should_close()
-    }
-
-    pub(super) fn settings_dialog(&mut self, ctx: &egui::Context, recording: &mut Option<Action>, note: &mut String) -> bool {
-        if let Some(a) = *recording {
-            let press = ctx.input_mut(|i| {
-                let at = i.events.iter().position(|e| matches!(e, Event::Key { pressed: true, .. }))?;
-                match i.events.remove(at) {
-                    Event::Key { key, modifiers, .. } => Some(Shortcut::from_press(key, modifiers)),
-                    _ => None,
-                }
-            });
-            if let Some(s) = press {
-                *recording = None;
-                *note = if s.key == Key::Escape {
-                    String::new()
-                } else if !s.allowed() {
-                    format!("{s} can't be used. Include Ctrl or Alt, or use a function key.")
-                } else {
-                    match self.config.keys.set(a, s) {
-                        Some(old) => format!("{s} now runs \u{201c}{}\u{201d}. \u{201c}{}\u{201d} has no shortcut any more.", a.label(), old.label()),
-                        None => format!("{s} now runs \u{201c}{}\u{201d}.", a.label()),
-                    }
-                };
-            }
-        }
-        modal(ctx, "settings", 520.0, |ui| {
-            ui.heading("Settings");
-            ui.horizontal(|ui| {
-                ui.label("Theme");
-                for (label, value) in [("System", ""), ("Light", "light"), ("Dark", "dark")] {
-                    if ui.selectable_label(self.config.theme == value, label).clicked() {
-                        self.config.theme = value.into();
-                        set_theme(ctx, value);
-                    }
-                }
-            });
-            let mut hidden = self.config.hidden;
-            if ui.checkbox(&mut hidden, "Show hidden files").changed() {
-                self.todo.push(Todo::Run(Action::Hidden));
-            }
-            ui.checkbox(&mut self.config.folder_sizes, "Show how much is in each folder")
-                .on_hover_text("Reads everything inside them, which can take a while");
-            if ui.button("Open folders with Stowage").on_hover_text("Makes it the default file manager and adds it to the app menu").clicked() {
-                *note = "Asking the system…".into();
-                self.background(|| {
-                    Some(match desktop::become_default() {
-                        Ok(()) => Msg::Note("Folders now open with Stowage.".into()),
-                        Err(e) => Msg::Problem(format!("The default couldn't be changed: {e}")),
-                    })
-                });
-                note.clear();
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong("Shortcuts");
-                ui.weak("Click one, then press the new keys.");
-            });
-            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 330.0).clamp(120.0, 420.0)).auto_shrink([false, false]).show(
-                ui,
-                |ui| {
-                    for &a in Action::ALL {
-                        ui.horizontal(|ui| {
-                            ui.label(a.label());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let rec = *recording == Some(a);
-                                let shown = if rec { "Press keys…".into() } else { self.config.keys.text(a) };
-                                if ui
-                                    .add(
-                                        egui::Button::new(if shown.is_empty() { "None".into() } else { shown })
-                                            .min_size(vec2(130.0, 0.0))
-                                            .selected(rec),
-                                    )
-                                    .clicked()
-                                {
-                                    *recording = if rec { None } else { Some(a) };
-                                    note.clear();
-                                }
-                            });
-                        });
-                    }
-                },
-            );
-            ui.add_sized([ui.available_width(), 34.0], egui::Label::new(RichText::new(&*note).small().weak()).wrap());
-            ui.horizontal(|ui| {
-                if ui.button("Reset shortcuts").clicked() {
-                    self.config.keys.reset();
-                    *note = "All shortcuts are back to their defaults.".into();
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.button("Done").clicked()).inner
-            })
-            .inner
-        }) == Some(false)
     }
 }

@@ -301,6 +301,9 @@ impl App {
             t.deselect();
             t.cursor = None;
         }
+        if back.double_clicked() && self.config.empty_up {
+            self.todo.push(Todo::Run(Action::Up));
+        }
         if back.secondary_clicked() {
             t.deselect();
         }
@@ -321,7 +324,7 @@ impl App {
                 self.zoom(&t.dir.clone(), by);
             }
         }
-        t.fit(list.size(), ROW);
+        t.fit(list.size(), self.config.style.row);
         ui.scope_builder(UiBuilder::new().max_rect(list).id_salt("list"), |ui| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             ui.style_mut().always_scroll_the_only_direction = true;
@@ -345,7 +348,8 @@ impl App {
                 area = area.scroll_offset(t.scroll);
             }
             let out = area.show_viewport(ui, |ui, view| {
-                ui.set_min_size(t.grid.size);
+                let spare = if self.config.past_end && !across { (list.height() - self.config.style.row).max(0.0) } else { 0.0 };
+                ui.set_min_size(t.grid.size + vec2(0.0, spare));
                 let origin = ui.max_rect().min.to_vec2();
                 for (y, s) in t.grid.heads() {
                     if y < view.bottom() && y + crate::grid::HEAD > view.top() {
@@ -463,7 +467,10 @@ impl App {
             }
             self.menu(ui, &[Action::CopyOther, Action::MoveOther, Action::CopyPath]);
             ui.separator();
-            self.menu(ui, &[Action::Rename, Action::Trash]);
+            if files.iter().any(|f| archive::stem(&f.to_string_lossy()).is_some()) {
+                self.menu(ui, &[Action::LookInside, Action::Extract]);
+            }
+            self.menu(ui, &[Action::Compress, Action::Rename, Action::Trash]);
         });
     }
 

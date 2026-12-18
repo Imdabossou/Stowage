@@ -1,20 +1,28 @@
 //! The window: places on the left, panes with tabs, the command box and the dialogs.
 
+mod bulk;
 mod dialogs;
 mod drops;
 mod files;
 mod helpers;
+mod inside;
 mod inspector;
+mod settings;
 mod sidebar;
+mod tabs;
 
+use self::bulk::Bulk;
 use self::helpers::*;
+use self::inside::Inside;
+use self::settings::Page;
+use crate::archive;
 use crate::clipboard;
 use crate::config::{self, Config, Group, Mode, Rule, SavedPanes};
 use crate::desktop::{self, Programs};
 use crate::dnd::{self, Dnd};
 use crate::drives;
 use crate::grid::Way;
-use crate::keys::{Action, Shortcut};
+use crate::keys::{self, Action, Shortcut};
 use crate::layout::{Node, Zone};
 use crate::listing::{self, Column, Entry, Place, Watch, fmt_size, fmt_time};
 use crate::ops::{Clash, Job, Outcome, Record, Worker};
@@ -33,7 +41,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-const ROW: f32 = 25.0;
 /// Room right of the last column, so the scroll bar doesn't cover it.
 const EDGE: f32 = 12.0;
 
@@ -61,13 +68,32 @@ impl Pane {
 /// What's being dragged with the mouse.
 enum Drag {
     Files(Vec<PathBuf>),
-    Tab { pane: u64, tab: u64 },
+    Tab {
+        pane: u64,
+        tab: u64,
+    },
+    /// Items in an archive.
+    Packed {
+        archive: PathBuf,
+        picks: Vec<PathBuf>,
+    },
 }
 
 enum Naming {
     Rename(PathBuf),
     Folder(PathBuf),
     File(PathBuf),
+    /// The panes and tabs as they are now.
+    Layout,
+}
+
+/// What the command box looks through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Find {
+    All,
+    Path,
+    Tabs,
+    Layouts,
 }
 
 enum Dialog {
@@ -95,14 +121,20 @@ enum Dialog {
     Palette {
         query: String,
         pick: usize,
-        path: bool,
+        find: Find,
         fresh: bool,
+        /// What programs can do with the selected files.
+        files: Vec<PathBuf>,
+        programs: Vec<(String, desktop::Program)>,
         folder: PathBuf,
         inside: Vec<PathBuf>,
         loading: Option<mpsc::Receiver<listing::Loaded>>,
     },
+    Bulk(Box<Bulk>),
     Settings {
-        recording: Option<Action>,
+        page: Page,
+        /// The command a shortcut is being set for, what's been pressed, and when the last press was.
+        recording: Option<(Action, keys::Presses, Instant)>,
         note: String,
     },
     Errors(Vec<String>),
@@ -123,6 +155,7 @@ enum Todo {
     Open(PathBuf, bool),
     OpenTab(PathBuf),
     CloseTab(u64, usize),
+    Layout(String),
     Copy(bool),
     Paste,
     Launch(desktop::Program, Vec<PathBuf>),
@@ -185,7 +218,11 @@ pub struct App {
     ctx: egui::Context,
     todo: Vec<Todo>,
     drop_rows: Vec<Target>,
-    last_accent: Option<Color32>,
+    styled: Option<(config::Style, Option<Color32>)>,
+    /// The first presses of a longer shortcut.
+    begun: keys::Presses,
+    /// The archive being looked into.
+    inside: Option<Inside>,
     may_save: bool,
     /// The saved layout, kept as it is because this window was opened for particular folders.
     session: Option<(Option<Node>, SavedPanes)>,
@@ -198,7 +235,6 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, folders: Vec<PathBuf>, theme_flag: Option<String>) -> App {
         let ctx = &cc.egui_ctx;
         crate::system_accent::start(ctx);
-        theme::apply(ctx);
         // Ctrl and plus change the size of the icons instead.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let config::Read { mut config, problem, may_save } = config::load();
@@ -238,7 +274,9 @@ impl App {
             ctx: ctx.clone(),
             todo: vec![],
             drop_rows: vec![],
-            last_accent: None,
+            styled: None,
+            begun: vec![],
+            inside: None,
             fonts: None,
             fonts_asked: false,
             quitting: false,
@@ -248,19 +286,9 @@ impl App {
             app.session = Some((config.layout.clone(), config.panes.clone()));
         }
         // Reopen the last session, but only if the layout and the tabs agree with each other.
-        let session = config.layout.take().filter(|n| {
-            let mut ids = n.panes();
-            ids.sort_unstable();
-            folders.is_empty() && ids.iter().eq(config.panes.keys()) && config.panes.values().all(|(tabs, _)| !tabs.is_empty())
-        });
+        let session = config.layout.take().filter(|n| folders.is_empty() && tabs::agree(n, &config.panes));
         if let Some(tree) = session {
-            for (id, (dirs, active)) in std::mem::take(&mut config.panes) {
-                let tabs: Vec<_> = dirs.into_iter().map(|d| Tab::new(app.id(), d, ctx)).collect();
-                app.panes.insert(id, Pane { active: active.min(tabs.len() - 1), tabs });
-                app.next = app.next.max(id + 1);
-            }
-            app.focus = tree.panes()[0];
-            app.tree = tree;
+            app.restore(tree, std::mem::take(&mut config.panes));
         } else {
             let dirs = if folders.is_empty() { vec![home] } else { folders };
             let tabs = dirs.into_iter().map(|d| Tab::new(app.id(), d, ctx)).collect();
@@ -340,7 +368,6 @@ impl App {
             self.dialog = self.waiting.pop_front();
         }
         self.find_fonts(ctx);
-        self.autosave(ctx);
     }
 
     /// Runs something that may take a while, and passes on what it says.
@@ -390,8 +417,8 @@ impl App {
     /// The settings and open tabs as they'd be saved now.
     fn snapshot(&mut self) -> Option<String> {
         (self.config.layout, self.config.panes) = self.session.clone().unwrap_or_else(|| {
-            let panes = self.panes.iter().map(|(id, p)| (*id, (p.tabs.iter().map(|t| t.dir.clone()).collect(), p.active)));
-            (Some(self.tree.clone()), panes.collect())
+            let (tree, panes) = self.arrangement();
+            (Some(tree), panes)
         });
         // A folder name that isn't valid Unicode can't be written, so save everything else.
         serde_json::to_string_pretty(&self.config).ok().or_else(|| {
@@ -399,6 +426,8 @@ impl App {
             self.config.layout = None;
             self.config.recent.retain(|p| p.to_str().is_some());
             self.config.pins.retain(|p| p.to_str().is_some());
+            self.config.closed.retain(|p| p.to_str().is_some());
+            self.config.layouts.retain(|_, (_, panes)| panes.values().all(|(d, _)| d.iter().all(|p| p.to_str().is_some())));
             self.config.rules.retain(|p, _| p.to_str().is_some());
             serde_json::to_string_pretty(&self.config).ok()
         })
@@ -503,9 +532,11 @@ impl App {
     // ---- Commands -----------------------------------------------------------------------
 
     fn go(&mut self, dir: PathBuf) {
-        self.config.recent.retain(|r| *r != dir);
-        self.config.recent.insert(0, dir.clone());
-        self.config.recent.truncate(60);
+        if !self.config.forget {
+            self.config.recent.retain(|r| *r != dir);
+            self.config.recent.insert(0, dir.clone());
+            self.config.recent.truncate(60);
+        }
         self.tab().go(dir);
     }
 
@@ -523,49 +554,6 @@ impl App {
             let (p, d) = (t.dir.join(&e.rel), e.is_dir);
             self.open(p, d);
         }
-    }
-
-    fn new_tab(&mut self, dir: PathBuf, ctx: &egui::Context) {
-        let t = Tab::new(self.id(), dir, ctx);
-        let p = self.panes.get_mut(&self.focus).unwrap();
-        p.active += 1;
-        p.tabs.insert(p.active, t);
-    }
-
-    fn close_tab(&mut self, pane: u64, i: usize) {
-        let only = self.panes.len() == 1;
-        let Some(p) = self.panes.get_mut(&pane) else { return };
-        if i >= p.tabs.len() || (p.tabs.len() == 1 && only) {
-            return;
-        }
-        p.tabs.remove(i);
-        if p.active > i || p.active == p.tabs.len() {
-            p.active = p.active.saturating_sub(1);
-        }
-        if p.tabs.is_empty() {
-            self.drop_pane(pane);
-        }
-    }
-
-    fn drop_pane(&mut self, pane: u64) {
-        self.panes.remove(&pane);
-        self.tree.remove(pane);
-        if self.focus == pane {
-            self.focus = self.tree.panes()[0];
-        }
-    }
-
-    fn split(&mut self, zone: Zone, ctx: &egui::Context) {
-        let dir = self.tab().dir.clone();
-        let (pane, tab) = (self.id(), self.id());
-        self.tree.split(self.focus, pane, zone);
-        self.panes.insert(pane, Pane { tabs: vec![Tab::new(tab, dir, ctx)], active: 0 });
-        self.focus = pane;
-    }
-
-    fn next_pane(&self) -> u64 {
-        let all = self.tree.panes();
-        all[(all.iter().position(|p| *p == self.focus).unwrap_or(0) + 1) % all.len()]
     }
 
     fn focus_box(&mut self, ctx: &egui::Context, deep: bool) {
@@ -589,7 +577,40 @@ impl App {
                 if path && !query.ends_with('/') {
                     query.push('/');
                 }
-                self.ask(Dialog::Palette { query, pick: 0, path, fresh: true, folder: PathBuf::new(), inside: vec![], loading: None });
+                self.palette(query, if path { Find::Path } else { Find::All });
+            }
+            Action::FindTab => self.palette(String::new(), Find::Tabs),
+            Action::Layouts if self.config.layouts.is_empty() => self.say("There are no saved layouts yet. Save this one first."),
+            Action::Layouts => self.palette(String::new(), Find::Layouts),
+            Action::SaveLayout => self.ask(Dialog::Name { what: Naming::Layout, text: "Layout".into(), fresh: true }),
+            Action::ReopenTab => match self.config.closed.pop() {
+                Some(d) => self.new_tab(d, ctx),
+                None => self.say("No tab has been closed."),
+            },
+            Action::LookInside => match &self.tab().selection()[..] {
+                [one] if archive::stem(&one.to_string_lossy()).is_some() => self.inside = Some(Inside::open(one.clone(), ctx)),
+                _ => self.say("Select one archive to look inside it."),
+            },
+            Action::Extract => {
+                let files = self.tab().selection();
+                let archives: Vec<_> = files.into_iter().filter(|f| archive::stem(&f.to_string_lossy()).is_some()).collect();
+                if archives.is_empty() {
+                    self.say("Select an archive to unpack.");
+                }
+                for archive in archives {
+                    let dest = archive.parent().unwrap_or(&dir).to_path_buf();
+                    self.worker.submit(Job::Extract { archive, picks: vec![], dest });
+                }
+            }
+            Action::Compress => {
+                let items = self.tab().selection();
+                let mut name = match &items[..] {
+                    [] => return self.say("Select something to compress first."),
+                    [one] => one.file_name().unwrap_or_default().to_owned(),
+                    _ => dir.file_name().unwrap_or("Files".as_ref()).to_owned(),
+                };
+                name.push(".zip");
+                self.worker.submit(Job::Compress { items, dest: dir, name });
             }
             Action::Filter => self.focus_box(ctx, false),
             Action::Search => self.focus_box(ctx, true),
@@ -622,7 +643,10 @@ impl App {
                     self.ask(Dialog::Name { what: Naming::Rename(one.clone()), text, fresh: true });
                 }
                 [] => self.say("Select something to rename first."),
-                _ => self.say("Select just one item to rename."),
+                _ => {
+                    let b = Bulk::new(self.tab());
+                    self.ask(Dialog::Bulk(Box::new(b)));
+                }
             },
             Action::Trash => {
                 let files = self.tab().selection();
@@ -697,8 +721,20 @@ impl App {
                     self.message = ("No terminal was found. Set the TERMINAL environment variable to the one you use.".into(), true);
                 }
             }
-            Action::Settings => self.ask(Dialog::Settings { recording: None, note: String::new() }),
+            Action::Settings => self.ask(Dialog::Settings { page: Page::General, recording: None, note: String::new() }),
         }
+    }
+
+    fn palette(&mut self, query: String, find: Find) {
+        let (files, kinds) = self.chosen();
+        let mut programs = vec![];
+        if let Some(first) = kinds.first().filter(|_| find == Find::All) {
+            self.read_programs();
+            let usual = self.programs.for_type(first).into_iter().filter(|p| p.id != "stowage.desktop").take(10);
+            programs.extend(usual.map(|p| (format!("Open with {}", p.name), p.clone())));
+            programs.extend(self.programs.actions(&kinds).into_iter().map(|p| (p.name.clone(), p.clone())));
+        }
+        self.ask(Dialog::Palette { query, pick: 0, find, fresh: true, files, programs, folder: PathBuf::new(), inside: vec![], loading: None });
     }
 
     /// Changes the size of the icons, switching to icons first if needed.
@@ -746,7 +782,8 @@ impl App {
 
     fn keyboard(&mut self, ctx: &egui::Context) {
         // An open menu has the keyboard, or Escape would clear the selection instead of closing it.
-        if self.dialog.is_some() || egui::Popup::is_any_open(ctx) {
+        if self.dialog.is_some() || egui::Popup::is_any_open(ctx) || self.inside.as_ref().is_some_and(|i| i.typing(ctx)) {
+            self.begun.clear();
             return;
         }
         let query_box = query_id(self.tab().id);
@@ -757,12 +794,13 @@ impl App {
             ctx.memory_mut(|m| m.surrender_focus(focused.unwrap()));
         }
         let mut events = ctx.input_mut(|i| std::mem::take(&mut i.events));
-        let actions = self.config.keys.take(&mut events, in_box);
+        let actions = self.config.keys.take(&mut events, in_box, &mut self.begun);
         let hidden = self.config.hidden;
         // With no text selected in the box, copy and cut mean the files.
         let text_chosen =
             in_box && egui::text_edit::TextEditState::load(ctx, query_box).and_then(|s| s.cursor.char_range()).is_some_and(|r| !r.is_empty());
         let mut type_into_box = false;
+        let looking = self.inside.is_some();
         let mut later = vec![];
         events.retain_mut(|e| match e {
             Event::Copy | Event::Cut if !text_chosen => {
@@ -806,6 +844,7 @@ impl App {
                             t.click(c, true, false);
                         }
                     }
+                    Key::Escape if looking && !in_box => self.inside = None,
                     Key::Escape => {
                         ctx.memory_mut(|m| m.surrender_focus(query_box));
                         if t.query.is_empty() && !t.deep {
@@ -840,6 +879,7 @@ impl App {
                 Todo::Open(p, d) => self.open(p, d),
                 Todo::OpenTab(p) => self.new_tab(p, ctx),
                 Todo::CloseTab(p, i) => self.close_tab(p, i),
+                Todo::Layout(name) => self.open_layout(&name),
                 Todo::Copy(cut) => self.copy(cut, ctx),
                 Todo::Paste => self.paste(String::new()),
                 Todo::Launch(p, files) => {
@@ -866,7 +906,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        theme::refresh(&ctx, &mut self.last_accent);
+        theme::refresh(&ctx, &self.config.style, &mut self.styled);
         self.poll(&ctx);
         if ctx.input(|i| i.viewport().close_requested()) && self.worker.busy() && !self.quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -904,8 +944,11 @@ impl eframe::App for App {
             }
             self.drops(ui, &rects);
         });
+        self.archive_window(&ctx);
         self.dialogs(&ctx);
         self.do_todo(&ctx);
+        // Last, so a change made anywhere in this frame is noticed: an idle window has no next one.
+        self.autosave(&ctx);
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {

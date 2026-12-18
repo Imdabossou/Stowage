@@ -46,7 +46,23 @@ impl App {
             paint.rect(r, 6.0, pal.card, Stroke::new(1.0, pal.card_stroke), egui::StrokeKind::Inside);
             paint.galley(r.min + vec2(7.0, 4.0), g, pal.text);
         };
+        // The archive window is in front of the panes.
+        if self.inside.as_ref().is_some_and(|i| i.rect.contains(at)) {
+            if released {
+                DragAndDrop::clear_payload(ctx);
+            }
+            return;
+        }
         match &*drag {
+            Drag::Packed { archive, picks } => {
+                label(&format!("Unpack {}", count(picks.len(), "item")));
+                let Some(t) = self.target(at, rects).filter(|t| !t.run) else { return };
+                mark(t.rect);
+                if released {
+                    DragAndDrop::clear_payload(ctx);
+                    self.worker.submit(Job::Extract { archive: archive.clone(), picks: picks.clone(), dest: t.path });
+                }
+            }
             Drag::Files(files) => {
                 label(&count(files.len(), "item"));
                 let Some(t) = self.target(at, rects).filter(|t| worth_it(files, t)) else { return };
@@ -59,14 +75,16 @@ impl App {
             Drag::Tab { pane: from, tab } => {
                 let Some((to, r)) = pane else { return };
                 let zone = Zone::at(r, at);
+                let copy = ctx.input(|i| i.modifiers.ctrl);
                 let alone = self.panes.get(from).is_none_or(|p| p.tabs.len() == 1);
-                if to == *from && (zone == Zone::Middle || alone) {
+                if to == *from && (zone == Zone::Middle || alone) && !copy {
                     return;
                 }
+                label(if copy { "Copy the tab here" } else { "Move the tab here" });
                 mark(zone.part(r));
                 if released {
                     DragAndDrop::clear_payload(ctx);
-                    self.move_tab(*from, *tab, to, zone);
+                    self.move_tab(*from, *tab, to, zone, copy);
                 }
             }
         }
@@ -100,14 +118,20 @@ impl App {
         }
     }
 
-    pub(super) fn move_tab(&mut self, from: u64, tab: u64, to: u64, zone: Zone) {
+    pub(super) fn move_tab(&mut self, from: u64, tab: u64, to: u64, zone: Zone, copy: bool) {
         let Some(p) = self.panes.get_mut(&from) else { return };
         let Some(i) = p.tabs.iter().position(|t| t.id == tab) else { return };
-        let t = p.tabs.remove(i);
-        if p.active > i || p.active == p.tabs.len() {
-            p.active = p.active.saturating_sub(1);
-        }
-        let empty = p.tabs.is_empty();
+        let t = if copy {
+            let dir = p.tabs[i].dir.clone();
+            Tab::new(self.id(), dir, &self.ctx)
+        } else {
+            let t = p.tabs.remove(i);
+            if p.active > i || p.active == p.tabs.len() {
+                p.active = p.active.saturating_sub(1);
+            }
+            t
+        };
+        let empty = self.panes[&from].tabs.is_empty();
         if zone == Zone::Middle {
             let p = self.panes.get_mut(&to).unwrap();
             p.tabs.push(t);

@@ -48,6 +48,34 @@ pub struct Rule {
     pub below: bool,
 }
 
+/// Colours chosen instead of the usual ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Colours {
+    pub accent: Option<[u8; 3]>,
+    pub background: Option<[u8; 3]>,
+    pub panes: Option<[u8; 3]>,
+    pub text: Option<[u8; 3]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Style {
+    pub scale: f32,
+    /// How tall a line in a list is.
+    pub row: f32,
+    pub animations: bool,
+    pub tips: bool,
+    pub light: Colours,
+    pub dark: Colours,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Style { scale: 1.0, row: 25.0, animations: true, tips: true, light: Colours::default(), dark: Colours::default() }
+    }
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -61,9 +89,21 @@ pub struct Config {
     pub preview: bool,
     /// Work out how much is in each folder. Off by default: it reads everything below.
     pub folder_sizes: bool,
+    pub style: Style,
+    /// Lists can be scrolled until the last item is at the top.
+    pub past_end: bool,
+    /// Double-clicking an empty spot opens the parent folder.
+    pub empty_up: bool,
+    /// Don't remember which folders were visited.
+    pub forget: bool,
     pub keys: Keys,
+    /// Extra names for commands, by command.
+    pub aliases: BTreeMap<String, String>,
     pub pins: Vec<PathBuf>,
     pub recent: Vec<PathBuf>,
+    /// Closed tabs, the last one closed at the end.
+    pub closed: Vec<PathBuf>,
+    pub layouts: BTreeMap<String, (Node, SavedPanes)>,
     pub layout: Option<Node>,
     pub panes: SavedPanes,
 }
