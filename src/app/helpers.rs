@@ -79,6 +79,24 @@ pub(super) fn file_icon(p: &egui::Painter, c: Pos2, color: Color32, link: bool) 
     }
 }
 
+pub(super) fn folder_large(p: &egui::Painter, c: Pos2, side: f32, color: Color32) {
+    let r = Rect::from_center_size(c + vec2(0.0, side * 0.05), vec2(side, side * 0.7));
+    p.rect_filled(Rect::from_min_size(r.min - vec2(0.0, side * 0.12), vec2(side * 0.42, side * 0.3)), side * 0.06, color.gamma_multiply(0.75));
+    p.rect_filled(r, side * 0.06, color);
+}
+
+/// A sheet of paper with the file's ending on it.
+pub(super) fn file_large(p: &egui::Painter, c: Pos2, side: f32, color: Color32, ending: &str) {
+    let r = Rect::from_center_size(c, vec2(side * 0.76, side));
+    let (s, fold) = (Stroke::new((side / 40.0).clamp(1.2, 2.5), color), side * 0.24);
+    let corner = r.right_top() + vec2(-fold, fold);
+    p.add(egui::Shape::closed_line(vec![r.left_top(), corner - vec2(0.0, fold), corner + vec2(fold, 0.0), r.right_bottom(), r.left_bottom()], s));
+    p.add(egui::Shape::line(vec![corner - vec2(0.0, fold), corner, corner + vec2(fold, 0.0)], s));
+    if side > 34.0 && !ending.is_empty() && ending.chars().count() <= 5 {
+        p.text(r.center() + vec2(0.0, side * 0.14), Align2::CENTER_CENTER, ending.to_uppercase(), FontId::proportional(side * 0.19), color);
+    }
+}
+
 pub(super) fn link_mark(p: &egui::Painter, r: Rect, color: Color32) {
     p.circle(r.left_bottom() + vec2(1.0, -1.0), 3.2, color, Stroke::new(1.5, p.ctx().global_style().visuals.panel_fill));
 }

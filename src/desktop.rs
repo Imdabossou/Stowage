@@ -263,7 +263,7 @@ impl Programs {
 }
 
 /// Splits a command the way desktop files quote it.
-fn words(s: &str) -> Vec<String> {
+pub fn words(s: &str) -> Vec<String> {
     let (mut out, mut word, mut quoted, mut any) = (vec![], String::new(), false, false);
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -324,6 +324,21 @@ fn commands(p: &Program, files: &[PathBuf]) -> Vec<Vec<OsString>> {
         out
     };
     if single && files.len() > 1 { files.iter().map(|f| one(std::slice::from_ref(f))).collect() } else { vec![one(files)] }
+}
+
+/// Programs that make thumbnails, with the types each one handles.
+pub fn thumbnailers() -> Vec<(String, Vec<String>)> {
+    let mut files = vec![];
+    data_dirs().iter().for_each(|d| files_in(&d.join("thumbnailers"), false, &mut files));
+    files
+        .iter()
+        .filter_map(|f| {
+            let all = sections(&std::fs::read_to_string(f).ok()?);
+            let s = all.get("Thumbnailer Entry")?;
+            let ready = s.get("TryExec").is_none_or(|t| installed(t));
+            ready.then(|| Some((s.get("Exec")?.clone(), list(s.get("MimeType"))))).flatten()
+        })
+        .collect()
 }
 
 /// Starts a program on its own, so it stays open when Stowage closes.

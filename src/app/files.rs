@@ -99,8 +99,8 @@ impl App {
                     self.todo.push(Todo::Run(a));
                 }
             }
-            let box_width = (ui.available_width() * 0.36).clamp(110.0, 240.0);
-            let crumbs = ui.available_width() - box_width - 92.0;
+            let box_width = (ui.available_width() * 0.32).clamp(90.0, 240.0);
+            let crumbs = ui.available_width() - box_width - 152.0;
             ui.allocate_ui_with_layout(vec2(crumbs.max(40.0), 26.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.set_min_width(crumbs.max(40.0));
                 self.crumbs(ui, t, crumbs.max(40.0));
@@ -123,7 +123,68 @@ impl App {
             if deep.clicked() {
                 edit.request_focus();
             }
+            let stay = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            egui::containers::menu::MenuButton::new("View").config(stay).ui(ui, |ui| self.view_menu(ui, t));
         });
+    }
+
+    fn view_menu(&mut self, ui: &mut egui::Ui, t: &Tab) {
+        ui.set_min_width(260.0);
+        let old = self.config.look_of(&t.dir);
+        let mut look = old;
+        ui.horizontal(|ui| {
+            for (m, label, a) in [
+                (Mode::List, "List", Action::ViewList),
+                (Mode::Tree, "Tree", Action::ViewTree),
+                (Mode::Columns, "Columns", Action::ViewColumns),
+                (Mode::Grid, "Icons", Action::ViewGrid),
+            ] {
+                ui.selectable_value(&mut look.mode, m, label).on_hover_text(self.config.keys.text(a));
+            }
+        });
+        // Always there, so the rest of the menu doesn't move.
+        ui.add_enabled(look.mode == Mode::Grid, egui::Slider::new(&mut look.zoom, 40.0..=400.0).show_value(false).text("Icon size"));
+        ui.separator();
+        ui.weak("Sort by");
+        ui.horizontal(|ui| {
+            for (c, label) in [(Column::Name, "Name"), (Column::Size, "Size"), (Column::Modified, "Changed"), (Column::Type, "Type")] {
+                ui.selectable_value(&mut look.sort.by, c, label);
+            }
+        });
+        ui.checkbox(&mut look.sort.down, "Last one first");
+        ui.separator();
+        ui.weak("Group by");
+        ui.add_enabled_ui(matches!(look.mode, Mode::List | Mode::Grid), |ui| {
+            ui.horizontal(|ui| {
+                for (g, label) in [(Group::None, "Nothing"), (Group::Kind, "Kind"), (Group::Date, "Date"), (Group::Size, "Size")] {
+                    ui.selectable_value(&mut look.group, g, label);
+                }
+            });
+        });
+        ui.separator();
+        ui.weak("Use this view for");
+        let rule = self.config.rule_for(&t.dir);
+        let here = rule.as_deref() == Some(&t.dir);
+        let below = rule.as_ref().is_some_and(|r| self.config.rules[r].below);
+        let outer = rule.as_ref().filter(|_| !here).map(|r| listing::display(Path::new(r.file_name().unwrap_or(r.as_os_str()))));
+        if ui.radio(rule.is_none(), "Every folder without its own").clicked()
+            && let Some(r) = &rule
+        {
+            self.config.rules.remove(r);
+            self.config.look = look;
+        }
+        if let Some(o) = outer {
+            let _ = ui.radio(true, format!("\u{201c}{o}\u{201d} and everything inside it"));
+        }
+        if ui.radio(here && !below, "Just this folder").clicked() {
+            self.config.rules.insert(t.dir.clone(), Rule { look, below: false });
+        }
+        if ui.radio(here && below, "This folder and everything inside it").clicked() {
+            self.config.rules.insert(t.dir.clone(), Rule { look, below: true });
+        }
+        if look != old {
+            self.config.change_look(&t.dir, |l| *l = look);
+        }
     }
 
     /// The folder's path as buttons. When space runs out, the first ones go.
@@ -168,18 +229,20 @@ impl App {
         let columns =
             [(Column::Name, "Name", full.width() - time_w - size_w - EDGE), (Column::Size, "Size", size_w), (Column::Modified, "Changed", time_w)];
 
-        // Column headings
-        let (head, _) = ui.allocate_exact_size(vec2(full.width(), 24.0), Sense::hover());
+        // Column headings. Views without columns are sorted from the View menu.
+        let headed = matches!(t.look.mode, Mode::List | Mode::Tree);
+        let (head, _) = ui.allocate_exact_size(vec2(full.width(), if headed { 24.0 } else { 2.0 }), Sense::hover());
         let mut x = head.left();
+        let sort = t.look.sort;
         for (by, label, w) in columns {
-            if w == 0.0 {
+            if w == 0.0 || !headed {
                 continue;
             }
             let rect = Rect::from_min_size(pos2(x, head.top()), vec2(w, head.height()));
             x += w;
             let r = ui.interact(rect, ui.scope_id().with(label), Sense::click());
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-            let on = self.config.sort.by == by && !t.searching();
+            let on = sort.by == by && !t.searching();
             let color = if on || r.hovered() { pal.text } else { pal.weak };
             let (at, align) = if by == Column::Name {
                 (rect.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER)
@@ -190,14 +253,15 @@ impl App {
             if on {
                 // Beside the label, on its inner side, so the label never moves.
                 let c = if by == Column::Name { shown.right_center() + vec2(9.0, 0.0) } else { shown.left_center() - vec2(9.0, 0.0) };
-                let d = if self.config.sort.down { 2.0 } else { -2.0 };
+                let d = if sort.down { 2.0 } else { -2.0 };
                 ui.painter().line_segment([c + vec2(-3.5, -d), c + vec2(0.0, d)], Stroke::new(1.4, color));
                 ui.painter().line_segment([c + vec2(3.5, -d), c + vec2(0.0, d)], Stroke::new(1.4, color));
             }
             if r.clicked() {
-                let s = &mut self.config.sort;
-                s.down = if s.by == by { !s.down } else { by != Column::Name };
-                s.by = by;
+                self.config.change_look(&t.dir, |l| {
+                    let down = if sort.by == by { !sort.down } else { by != Column::Name };
+                    l.sort = listing::Sort { by, down };
+                });
             }
         }
         ui.painter().hline(head.x_range(), head.bottom(), Stroke::new(1.0, pal.card_stroke));
@@ -232,7 +296,7 @@ impl App {
     pub(super) fn rows(&mut self, ui: &mut egui::Ui, t: &mut Tab, list: Rect, size_w: f32, time_w: f32) {
         let pal = palette(ui);
         // The empty space below the rows takes right-clicks too.
-        let back = ui.interact(list, ui.scope_id().with("background"), Sense::click());
+        let back = ui.interact(list, ui.scope_id().with("background"), Sense::click_and_drag());
         if back.clicked() {
             t.deselect();
             t.cursor = None;
@@ -251,38 +315,77 @@ impl App {
             ui.painter().text(list.center(), Align2::CENTER_CENTER, msg, FontId::proportional(14.0), pal.weak);
             return;
         }
+        if ui.rect_contains_pointer(list) {
+            let by = ui.input(|i| i.zoom_delta());
+            if by != 1.0 {
+                self.zoom(&t.dir.clone(), by);
+            }
+        }
+        t.fit(list.size(), ROW);
         ui.scope_builder(UiBuilder::new().max_rect(list).id_salt("list"), |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let mut area = egui::ScrollArea::vertical().id_salt(("rows", t.id)).auto_shrink([false, false]);
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            ui.style_mut().always_scroll_the_only_direction = true;
+            let across = t.grid.across;
+            let mut area = egui::ScrollArea::new([across, !across]).id_salt(("rows", t.id, across)).auto_shrink([false, false]);
+            if std::mem::take(&mut t.to_top) {
+                t.scroll = egui::Vec2::ZERO;
+                area = area.scroll_offset(egui::Vec2::ZERO);
+            }
             if std::mem::take(&mut t.reveal)
                 && let Some(c) = t.cursor
             {
-                let (top, bottom) = (c as f32 * ROW, (c + 1) as f32 * ROW);
-                if top < t.scroll {
-                    area = area.vertical_scroll_offset(top);
-                } else if bottom > t.scroll + list.height() {
-                    area = area.vertical_scroll_offset(bottom - list.height());
-                }
-            } else if t.scroll == 0.0 {
-                // A new folder starts at the top, whatever the last one was scrolled to.
-                area = area.vertical_scroll_offset(0.0);
+                let cell = t.grid.rect(c);
+                // As little as possible, so the list stays put while the cursor is in view.
+                let near = |at: f32, from: f32, to: f32, room: f32| at.min(from).max(to - room).max(0.0);
+                t.scroll = if across {
+                    vec2(near(t.scroll.x, cell.left(), cell.right(), list.width()), 0.0)
+                } else {
+                    vec2(0.0, near(t.scroll.y, cell.top(), cell.bottom(), list.height()))
+                };
+                area = area.scroll_offset(t.scroll);
             }
-            let out = area.show_rows(ui, ROW, t.view.len(), |ui, range| {
-                for i in range {
-                    self.file_row(ui, t, i, size_w, time_w, &pal);
+            let out = area.show_viewport(ui, |ui, view| {
+                ui.set_min_size(t.grid.size);
+                let origin = ui.max_rect().min.to_vec2();
+                for (y, s) in t.grid.heads() {
+                    if y < view.bottom() && y + crate::grid::HEAD > view.top() {
+                        let at = pos2(list.left() + 6.0, origin.y + y + crate::grid::HEAD - 13.0);
+                        let used = text(ui.painter(), at, list.width(), &s.title, 13.0, pal.text);
+                        text(ui.painter(), at + vec2(used + 8.0, 0.0), 80.0, &thousands(s.len), 12.0, pal.weak);
+                    }
                 }
+                for i in t.grid.seen(view) {
+                    let rect = t.grid.rect(i).translate(origin);
+                    self.file_cell(ui, t, i, rect, size_w, time_w, &pal);
+                }
+                self.select_band(ui, t, &back, origin, &pal);
             });
-            // Wheel input arrives inside the scroll area, so read it back for the next frame.
-            t.scroll = out.state.clamped_offset().y;
-            if t.scroll == 0.0 && ui.input(|i| i.smooth_scroll_delta().y < 0.0) && ui.rect_contains_pointer(list) {
-                t.scroll = f32::EPSILON;
-            }
+            t.scroll = out.state.clamped_offset();
         });
     }
 
-    pub(super) fn file_row(&mut self, ui: &mut egui::Ui, t: &mut Tab, i: usize, size_w: f32, time_w: f32, pal: &Palette) {
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    /// Dragging from an empty spot selects everything the rectangle touches.
+    fn select_band(&mut self, ui: &egui::Ui, t: &mut Tab, back: &egui::Response, origin: egui::Vec2, pal: &Palette) {
+        let Some(at) = ui.ctx().pointer_interact_pos().map(|p| p - origin) else { return };
+        if back.drag_started_by(egui::PointerButton::Primary) {
+            let start = ui.input(|i| i.pointer.press_origin()).map_or(at, |p| p - origin);
+            let before = if ui.input(|i| i.modifiers.ctrl) { t.selected.clone() } else { HashSet::new() };
+            self.band = Some((t.id, start, before));
+        }
+        let Some((_, start, before)) = self.band.as_ref().filter(|b| b.0 == t.id) else { return };
+        let r = Rect::from_two_pos(*start, at);
+        t.touch(&t.grid.touched(r), before);
+        ui.painter().rect(r.translate(origin), 2.0, pal.accent.gamma_multiply(0.12), Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
+        if back.drag_stopped() {
+            self.band = None;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn file_cell(&mut self, ui: &mut egui::Ui, t: &mut Tab, i: usize, rect: Rect, size_w: f32, time_w: f32, pal: &Palette) {
         let Some(e) = t.row(i).cloned() else { return };
+        let tile = t.look.mode == Mode::Grid;
+        let rect = if tile { rect.shrink(3.0) } else { rect };
         let r = ui.interact(rect, ui.scope_id().with(("row", i)), Sense::click_and_drag());
         let selected = t.selected.contains(&e.rel);
         let path = t.dir.join(&e.rel);
@@ -298,32 +401,18 @@ impl App {
         }
         let cut = self.clip.cut && self.clip.files.contains(&path);
         let fade = if cut || e.hidden() { 0.55 } else { 1.0 };
-        let y = rect.center().y;
-        if e.is_dir {
-            folder_icon(p, pos2(rect.left() + 15.0, y), pal.accent.gamma_multiply(fade), e.is_link);
+        let mut arrow_hit = false;
+        if tile {
+            self.tile(ui, &e, &path, rect, fade, t.look.zoom, pal);
         } else {
-            file_icon(p, pos2(rect.left() + 15.0, y), pal.weak.gamma_multiply(fade), e.is_link);
-        }
-        let name_w = rect.width() - 34.0 - size_w - time_w - EDGE;
-        // Search results show the file's name first, then the folder it's in.
-        let (name, place) = match e.text.rsplit_once('/') {
-            Some((d, n)) => (n, d),
-            None => (&*e.text, ""),
-        };
-        let used = text(p, pos2(rect.left() + 30.0, y), name_w, name, 14.0, pal.text.gamma_multiply(fade));
-        let side = if e.broken { "broken link" } else { place };
-        if !side.is_empty() && name_w - used > 40.0 {
-            text(p, pos2(rect.left() + 40.0 + used, y), name_w - used - 10.0, side, 12.0, pal.weak.gamma_multiply(fade));
-        }
-        let small = FontId::proportional(12.5);
-        if size_w > 0.0 && !e.is_dir && !e.broken {
-            p.text(pos2(rect.right() - time_w - EDGE, y), Align2::RIGHT_CENTER, fmt_size(e.size), small.clone(), pal.weak);
-        }
-        if time_w > 0.0 {
-            p.text(pos2(rect.right() - EDGE, y), Align2::RIGHT_CENTER, fmt_time(e.modified), small, pal.weak);
+            arrow_hit = self.line(ui, t, &e, &r, rect, fade, (size_w, time_w), pal);
         }
         if e.is_dir || e.exec {
             self.drop_rows.push(Target { rect, path: path.clone(), run: !e.is_dir });
+        }
+        if arrow_hit {
+            t.toggle(&e.rel, self.config.hidden);
+            return;
         }
 
         if r.drag_started_by(egui::PointerButton::Primary) {
@@ -376,6 +465,113 @@ impl App {
             ui.separator();
             self.menu(ui, &[Action::Rename, Action::Trash]);
         });
+    }
+
+    /// One line of a list, tree or set of columns. Returns whether the tree's arrow was clicked.
+    #[allow(clippy::too_many_arguments)]
+    fn line(&self, ui: &egui::Ui, t: &Tab, e: &Entry, r: &egui::Response, rect: Rect, fade: f32, widths: (f32, f32), pal: &Palette) -> bool {
+        let p = ui.painter();
+        let y = rect.center().y;
+        let plain = t.query.trim().is_empty();
+        let (mut left, mut hit) = (rect.left(), false);
+        if t.look.mode == Mode::Tree && plain {
+            left += (e.rel.components().count().saturating_sub(1) as f32 * 18.0).min(rect.width() * 0.5);
+            if e.is_dir {
+                let spot = Rect::from_center_size(pos2(left + 9.0, y), vec2(18.0, rect.height()));
+                let over = ui.rect_contains_pointer(spot);
+                let s = Stroke::new(1.5, if over { pal.text } else { pal.weak });
+                let c = spot.center();
+                let points = if t.open.contains(&e.rel) {
+                    [vec2(-4.0, -2.0), vec2(0.0, 2.0), vec2(4.0, -2.0)]
+                } else {
+                    [vec2(-2.0, -4.0), vec2(2.0, 0.0), vec2(-2.0, 4.0)]
+                };
+                p.add(egui::Shape::line(points.map(|v| c + v).into(), s));
+                hit = over && r.clicked();
+            }
+            left += 16.0;
+        }
+        if e.is_dir {
+            folder_icon(p, pos2(left + 15.0, y), pal.accent.gamma_multiply(fade), e.is_link);
+        } else {
+            file_icon(p, pos2(left + 15.0, y), pal.weak.gamma_multiply(fade), e.is_link);
+        }
+        let (size_w, time_w) = if t.look.mode == Mode::Columns { (0.0, 0.0) } else { widths };
+        let name_w = rect.right() - left - 34.0 - size_w - time_w - EDGE;
+        // Search results show the file's name first, then the folder it's in.
+        let (name, place) = match e.text.rsplit_once('/') {
+            Some((d, n)) => (n, d),
+            None => (&*e.text, ""),
+        };
+        let used = text(p, pos2(left + 30.0, y), name_w, name, 14.0, pal.text.gamma_multiply(fade));
+        let side = if e.broken {
+            "broken link"
+        } else if t.look.mode == Mode::Tree && plain {
+            ""
+        } else {
+            place
+        };
+        if !side.is_empty() && name_w - used > 40.0 {
+            text(p, pos2(left + 40.0 + used, y), name_w - used - 10.0, side, 12.0, pal.weak.gamma_multiply(fade));
+        }
+        let small = FontId::proportional(12.5);
+        let known = e.is_dir && t.measure && t.sizes.contains_key(&e.rel);
+        if size_w > 0.0 && !e.broken && (known || !e.is_dir) {
+            let right = rect.right() - time_w - EDGE;
+            p.text(pos2(right, y), Align2::RIGHT_CENTER, fmt_size(e.size), small.clone(), pal.weak);
+            if t.measure && t.largest > 0 {
+                // How much of the biggest one this is.
+                let share = (e.size as f64 / t.largest as f64) as f32 * (size_w - 14.0);
+                p.rect_filled(
+                    Rect::from_min_max(pos2(right - share, rect.bottom() - 3.5), pos2(right, rect.bottom() - 1.5)),
+                    1.0,
+                    pal.accent.gamma_multiply(0.7),
+                );
+            }
+        }
+        if time_w > 0.0 {
+            p.text(pos2(rect.right() - EDGE, y), Align2::RIGHT_CENTER, fmt_time(e.modified), small, pal.weak);
+        }
+        hit
+    }
+
+    /// One item in the grid: its picture or icon, and its name below.
+    #[allow(clippy::too_many_arguments)]
+    fn tile(&mut self, ui: &egui::Ui, e: &Entry, path: &Path, rect: Rect, fade: f32, zoom: f32, pal: &Palette) {
+        let spot = Rect::from_center_size(pos2(rect.center().x, rect.top() + 4.0 + zoom / 2.0), vec2(zoom, zoom));
+        let name = e.text.rsplit('/').next().unwrap_or(&e.text);
+        self.picture(ui, e, path, spot, fade, pal);
+        let mut job = egui::text::LayoutJob::simple(name.into(), FontId::proportional(13.0), pal.text.gamma_multiply(fade), rect.width() - 10.0);
+        job.halign = Align::Center;
+        job.wrap.max_rows = 2;
+        job.wrap.break_anywhere = !name.contains([' ', '-', '_']);
+        let g = ui.painter().layout_job(job);
+        ui.painter().galley(pos2(rect.center().x, spot.bottom() + 4.0), g, pal.text);
+    }
+
+    /// The file's thumbnail, or a large icon while there isn't one.
+    pub(super) fn picture(&mut self, ui: &egui::Ui, e: &Entry, path: &Path, spot: Rect, fade: f32, pal: &Palette) -> bool {
+        let p = ui.painter();
+        let kind = self.programs.type_of(&e.text, e.is_dir);
+        if !e.is_dir
+            && !e.broken
+            && thumbs::possible(&kind)
+            && let Thumb::Ready(tex) = self.thumbs.get(path, e.modified, &kind, spot.width().max(spot.height()) * ui.pixels_per_point())
+        {
+            let size = tex.size_vec2();
+            // Never blown up past its real size, which would only look blurred.
+            let scale = (spot.width() / size.x).min(spot.height() / size.y).min(1.0 / ui.pixels_per_point()).max((24.0 / size.max_elem()).min(1.0));
+            let at = Rect::from_center_size(spot.center(), size * scale);
+            p.image(tex.id(), at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(fade));
+            return true;
+        }
+        let side = (spot.width().min(spot.height()) * 0.72).min(110.0);
+        if e.is_dir {
+            folder_large(p, spot.center(), side, pal.accent.gamma_multiply(fade));
+        } else {
+            file_large(p, spot.center(), side, pal.weak.gamma_multiply(fade), &listing::ending(&e.text));
+        }
+        false
     }
 
     /// "Open with", and the actions other programs have added.

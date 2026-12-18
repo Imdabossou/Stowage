@@ -4,14 +4,17 @@ mod config;
 mod desktop;
 mod dnd;
 mod drives;
+mod grid;
 mod keys;
 mod layout;
 mod listing;
 mod ops;
+mod preview;
 mod search;
 mod system_accent;
 mod tab;
 mod theme;
+mod thumbs;
 
 use std::path::PathBuf;
 

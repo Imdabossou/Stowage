@@ -46,6 +46,13 @@ actions! {
     SelectAll "Select all" "Ctrl+A"
     Invert "Invert selection" "Ctrl+I"
     Hidden "Show or hide hidden files" "Ctrl+H"
+    ViewList "View as a list" "Ctrl+1"
+    ViewTree "View as a tree" "Ctrl+2"
+    ViewColumns "View as columns" "Ctrl+3"
+    ViewGrid "View as icons" "Ctrl+4"
+    ZoomIn "Bigger icons" "Ctrl+Plus"
+    ZoomOut "Smaller icons" "Ctrl+Minus"
+    Preview "Show or hide the preview" "F3"
     Pin "Pin or unpin this folder" "Ctrl+B"
     Terminal "Open a terminal here" "F4"
     Settings "Settings" "Ctrl+Comma"
@@ -76,7 +83,9 @@ impl Shortcut {
     }
 
     pub fn from_press(key: Key, m: Modifiers) -> Shortcut {
-        Shortcut { ctrl: m.ctrl, alt: m.alt, shift: m.shift, key }
+        // Plus is above the equals sign on many keyboards, so take either, with or without Shift.
+        let plus = m.ctrl && matches!(key, Key::Plus | Key::Equals);
+        Shortcut { ctrl: m.ctrl, alt: m.alt, shift: m.shift && !plus, key: if plus { Key::Plus } else { key } }
     }
 
     /// Plain letters filter the list, and the list needs its own keys.

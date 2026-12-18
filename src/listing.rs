@@ -1,5 +1,6 @@
 //! Reading folders, always off the UI thread so a slow or sleeping drive can't freeze the window.
 
+use crate::config::Group;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -45,7 +46,7 @@ impl Entry {
     }
 
     pub fn hidden(&self) -> bool {
-        self.text.starts_with('.')
+        self.text.starts_with('.') || self.text.contains("/.")
     }
 }
 
@@ -76,22 +77,34 @@ fn secs(t: Option<SystemTime>) -> i64 {
 
 pub struct Loaded {
     pub dir: PathBuf,
-    pub stamp: Option<SystemTime>,
+    /// When each folder that was read last changed.
+    pub stamps: HashMap<PathBuf, Option<SystemTime>>,
     pub result: Result<Vec<Entry>, String>,
 }
 
-pub fn load(dir: PathBuf, wake: impl FnOnce() + Send + 'static) -> mpsc::Receiver<Loaded> {
+/// Reads `dir`, and the folders inside it that are `open` in a tree.
+pub fn load(dir: PathBuf, open: Vec<PathBuf>, wake: impl FnOnce() + Send + 'static) -> mpsc::Receiver<Loaded> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         // Taken first, so a change during the read is noticed as one.
-        let stamp = stamp(&dir);
-        let result = fs::read_dir(&dir).map(|d| d.flatten().map(|e| Entry::read(&dir, e.file_name().into())).collect()).map_err(|e| match e.kind() {
+        let mut stamps = HashMap::from([(dir.clone(), stamp(&dir))]);
+        let read =
+            |rel: &Path| fs::read_dir(dir.join(rel)).map(|d| d.flatten().map(|e| Entry::read(&dir, rel.join(e.file_name()))).collect::<Vec<_>>());
+        let result = read(Path::new("")).map(|mut v| {
+            for o in &open {
+                let full = dir.join(o);
+                stamps.insert(full.clone(), stamp(&full));
+                v.extend(read(o).unwrap_or_default());
+            }
+            v
+        });
+        let result = result.map_err(|e| match e.kind() {
             std::io::ErrorKind::PermissionDenied => "You don't have permission to look in this folder.".to_string(),
             std::io::ErrorKind::NotFound => "This folder doesn't exist.".into(),
             std::io::ErrorKind::NotADirectory => "This is a file, not a folder.".into(),
             _ => format!("This folder couldn't be read: {e}"),
         });
-        let _ = tx.send(Loaded { dir, stamp, result });
+        let _ = tx.send(Loaded { dir, stamps, result });
         wake();
     });
     rx
@@ -106,6 +119,7 @@ pub enum Column {
     Name,
     Size,
     Modified,
+    Type,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -129,9 +143,88 @@ pub fn sort(entries: &mut [Entry], s: Sort) {
             Column::Name => name(),
             Column::Size => a.size.cmp(&b.size),
             Column::Modified => a.modified.cmp(&b.modified),
+            Column::Type => ending(&a.text).cmp(&ending(&b.text)),
         };
         b.is_dir.cmp(&a.is_dir).then(if s.down { o.reverse() } else { o }).then_with(name)
     });
+}
+
+/// The part after the last dot, in lower case. Empty without one.
+pub fn ending(name: &str) -> String {
+    let name = name.rsplit('/').next().unwrap_or(name);
+    name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()).map(|(_, e)| e.to_lowercase()).unwrap_or_default()
+}
+
+/// Sorts each folder's contents, and puts what's in an open folder right after it.
+pub fn arrange(mut entries: Vec<Entry>, s: Sort) -> Vec<Entry> {
+    let nested = |e: &Entry| e.rel.components().nth(1).is_some();
+    if !entries.iter().any(nested) {
+        sort(&mut entries, s);
+        return entries;
+    }
+    let mut by: HashMap<PathBuf, Vec<Entry>> = HashMap::new();
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        by.entry(e.rel.parent().unwrap_or(Path::new("")).into()).or_default().push(e);
+    }
+    by.values_mut().for_each(|v| sort(v, s));
+    fn emit(at: &Path, by: &mut HashMap<PathBuf, Vec<Entry>>, out: &mut Vec<Entry>) {
+        for e in by.remove(at).into_iter().flatten() {
+            let (rel, dir) = (e.rel.clone(), e.is_dir);
+            out.push(e);
+            if dir {
+                emit(&rel, by, out);
+            }
+        }
+    }
+    emit(Path::new(""), &mut by, &mut out);
+    out
+}
+
+/// Which heading an item goes under, and where that heading comes.
+pub fn group(e: &Entry, by: Group, now: i64) -> (u8, &'static str) {
+    const DAY: i64 = 86_400;
+    match by {
+        Group::None => (0, ""),
+        Group::Kind if e.is_dir => (0, "Folders"),
+        Group::Kind => match &ending(&e.text)[..] {
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "svg" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "avif" | "jxl" | "ico" | "psd" | "kra"
+            | "xcf" | "raw" | "cr2" | "nef" | "arw" | "dng" => (1, "Pictures"),
+            "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" | "wmv" | "mpg" | "mpeg" | "ogv" => (2, "Videos"),
+            "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "mid" | "midi" | "wma" | "aiff" => (3, "Music and sound"),
+            "pdf" | "doc" | "docx" | "odt" | "xls" | "xlsx" | "ods" | "ppt" | "pptx" | "odp" | "txt" | "md" | "rtf" | "epub" | "csv" | "tex" => {
+                (4, "Documents")
+            }
+            "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar" | "iso" | "img" => (5, "Archives"),
+            "appimage" | "deb" | "rpm" | "exe" | "msi" | "apk" | "jar" | "desktop" | "flatpakref" => (6, "Programs"),
+            _ if e.exec => (6, "Programs"),
+            _ => (7, "Other files"),
+        },
+        Group::Date => {
+            use chrono::{Local, TimeZone};
+            // Days start at midnight here, not a whole number of hours ago.
+            let midnight =
+                Local.timestamp_opt(now, 0).single().and_then(|t| t.date_naive().and_hms_opt(0, 0, 0)?.and_local_timezone(Local).earliest());
+            let today = midnight.map_or(now - DAY, |t| t.timestamp());
+            match e.modified {
+                t if t >= today => (0, "Today"),
+                t if t >= today - DAY => (1, "Yesterday"),
+                t if t >= today - 6 * DAY => (2, "Earlier this week"),
+                t if t >= today - 30 * DAY => (3, "In the last month"),
+                t if t >= today - 365 * DAY => (4, "In the last year"),
+                _ => (5, "Older"),
+            }
+        }
+        Group::Size if e.is_dir => (0, "Folders"),
+        Group::Size => match e.size {
+            1_000_000_000.. => (1, "Over 1 GB"),
+            100_000_000.. => (2, "100 MB to 1 GB"),
+            1_000_000.. => (3, "1 MB to 100 MB"),
+            10_000.. => (4, "10 KB to 1 MB"),
+            1.. => (5, "Under 10 KB"),
+            0 => (6, "Empty"),
+        },
+    }
 }
 
 /// Case-insensitive, with numbers in number order: "track 2" before "track 10".
@@ -306,6 +399,29 @@ mod tests {
         let mut v = vec![e("big", false, 9), e("dir", true, 0), e("small", false, 1)];
         sort(&mut v, Sort { by: Column::Size, down: true });
         assert_eq!(v.iter().map(|e| &*e.text).collect::<Vec<_>>(), ["dir", "big", "small"]);
+    }
+
+    #[test]
+    fn a_tree_keeps_contents_under_their_folder() {
+        let e = |n: &str, d| Entry { rel: n.into(), text: n.into(), is_dir: d, ..Default::default() };
+        let v = arrange(
+            vec![e("b", true), e("z", false), e("b/2", false), e("a", true), e("b/c/x", false), e("b/c", true), e("gone/x", false)],
+            Sort::default(),
+        );
+        assert_eq!(v.iter().map(|e| &*e.text).collect::<Vec<_>>(), ["a", "b", "b/c", "b/c/x", "b/2", "z"]);
+    }
+
+    #[test]
+    fn groups() {
+        let e = |n: &str, size, modified| Entry { text: n.into(), size, modified, ..Default::default() };
+        let now = 1_790_000_000;
+        assert_eq!(group(&e("d/a.TAR.gz", 0, 0), Group::Kind, now).1, "Archives");
+        assert_eq!(group(&e(".bashrc", 0, 0), Group::Kind, now).1, "Other files");
+        assert_eq!(
+            [now, now - 90_000 - 86_400 * 2, now - 86_400 * 20, 0].map(|t| group(&e("a", 0, t), Group::Date, now).1),
+            ["Today", "Earlier this week", "In the last month", "Older"]
+        );
+        assert_eq!([0, 9, 2_000_000].map(|s| group(&e("a", s, 0), Group::Size, now).1), ["Empty", "Under 10 KB", "1 MB to 100 MB"]);
     }
 
     #[test]

@@ -1,13 +1,16 @@
 //! One open folder: what's in it, what's shown, and what's selected.
 
-use crate::listing::{self, Entry, Loaded, Sort};
+use crate::config::{Group, Look, Mode};
+use crate::grid::{Grid, Section, Way};
+use crate::listing::{self, Column, Entry, Loaded};
 use crate::search::{self, Results, Search};
 use eframe::egui;
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What's selected, for the footer.
 #[derive(Clone, Copy)]
@@ -21,6 +24,18 @@ pub struct Stats {
 struct Marks {
     cursor: Option<PathBuf>,
     anchor: Option<PathBuf>,
+}
+
+/// Folder sizes being worked out.
+struct Measuring {
+    sizes: mpsc::Receiver<(PathBuf, u64)>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Measuring {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 pub struct Tab {
@@ -38,13 +53,30 @@ pub struct Tab {
     pub cursor: Option<usize>,
     pub anchor: usize,
     pub error: Option<String>,
-    pub scroll: f32,
+    pub scroll: egui::Vec2,
+    /// Start at the top, whatever the last folder was scrolled to.
+    pub to_top: bool,
     pub reveal: bool,
     /// Select these once they show up, after a paste or rename.
     pub want: Vec<PathBuf>,
-    pub stamp: Option<SystemTime>,
+    /// When each folder that's shown last changed.
+    pub stamps: HashMap<PathBuf, Option<SystemTime>>,
     /// The watcher's date that the last reload answered. It lags behind, so seeing it again is no news.
-    pub answered: Option<Option<SystemTime>>,
+    pub answered: HashMap<PathBuf, Option<SystemTime>>,
+    pub look: Look,
+    /// Headings, when the view is grouped.
+    pub sections: Vec<Section>,
+    pub grid: Grid,
+    room: (egui::Vec2, f32),
+    /// Folders opened inside the tree.
+    pub open: BTreeSet<PathBuf>,
+    /// Whether to work out folder sizes, and the ones known so far.
+    pub measure: bool,
+    pub sizes: HashMap<PathBuf, u64>,
+    unmeasured: bool,
+    /// The biggest size shown, to compare the others with.
+    pub largest: u64,
+    measuring: Option<Measuring>,
     /// Needs fonts for more than Latin, Greek and Cyrillic.
     pub foreign: bool,
     pub hidden_count: usize,
@@ -72,11 +104,22 @@ impl Tab {
             cursor: None,
             anchor: 0,
             error: None,
-            scroll: 0.0,
+            scroll: egui::Vec2::ZERO,
+            to_top: true,
             reveal: false,
             want: vec![],
-            stamp: None,
-            answered: None,
+            stamps: HashMap::new(),
+            answered: HashMap::new(),
+            look: Look::default(),
+            sections: vec![],
+            grid: Grid::default(),
+            room: (egui::Vec2::ZERO, 25.0),
+            open: BTreeSet::new(),
+            measure: false,
+            sizes: HashMap::new(),
+            unmeasured: false,
+            largest: 0,
+            measuring: None,
             foreign: false,
             hidden_count: 0,
             pick: false,
@@ -104,7 +147,7 @@ impl Tab {
 
     fn start_load(&mut self) {
         let ctx = self.ctx.clone();
-        self.loading = Some(listing::load(self.dir.clone(), move || ctx.request_repaint()));
+        self.loading = Some(listing::load(self.dir.clone(), self.open.iter().cloned().collect(), move || ctx.request_repaint()));
     }
 
     pub fn reload(&mut self, hidden: bool) {
@@ -153,10 +196,13 @@ impl Tab {
         self.want.clear();
         self.cursor = None;
         self.anchor = 0;
-        self.scroll = 0.0;
+        self.to_top = true;
         self.error = None;
-        self.stamp = None;
-        self.answered = None;
+        self.stamps.clear();
+        self.answered.clear();
+        self.open.clear();
+        self.sizes.clear();
+        self.measuring = None;
         self.pick = false;
         self.stats.set(None);
         self.start_load();
@@ -187,7 +233,7 @@ impl Tab {
         self.search = Some(Search::start(self.dir.clone(), self.query.clone(), hidden, move || ctx.request_repaint()));
     }
 
-    pub fn poll(&mut self, hidden: bool, sort: Sort) {
+    pub fn poll(&mut self, hidden: bool) {
         if let Some(r) = self.search.as_ref().and_then(Search::poll)
             && r.query == self.query
         {
@@ -201,7 +247,7 @@ impl Tab {
             if l.dir != self.dir {
                 return;
             }
-            self.stamp = l.stamp;
+            self.stamps = l.stamps;
             let mut entries = l.result.unwrap_or_else(|e| {
                 self.error = Some(e);
                 vec![]
@@ -209,8 +255,9 @@ impl Tab {
             if !entries.is_empty() {
                 self.error = None;
             }
-            listing::sort(&mut entries, sort);
-            self.set_entries(entries, hidden);
+            self.add_sizes(&mut entries);
+            self.set_entries(listing::arrange(entries, self.look.sort), hidden);
+            self.unmeasured = true;
             if !self.want.is_empty() {
                 let want: HashSet<_> = std::mem::take(&mut self.want).into_iter().collect();
                 if let Some(i) = self.view.iter().position(|&i| want.contains(&self.entries[i].rel)) {
@@ -224,11 +271,120 @@ impl Tab {
         }
     }
 
-    pub fn resort(&mut self, hidden: bool, sort: Sort) {
+    /// Sorts and filters again, after `hidden` or the look changed.
+    pub fn resort(&mut self, hidden: bool) {
         if self.search.is_none() {
             let marks = self.marks();
-            listing::sort(&mut self.entries, sort);
+            self.entries = listing::arrange(std::mem::take(&mut self.entries), self.look.sort);
             self.refilter(hidden, marks);
+        }
+    }
+
+    pub fn set_look(&mut self, look: Look, hidden: bool) {
+        let old = std::mem::replace(&mut self.look, look);
+        if old == look {
+            return;
+        }
+        self.reveal = true;
+        if old.mode == Mode::Tree && look.mode != Mode::Tree && !self.open.is_empty() {
+            self.open.clear();
+            if self.search.is_none() {
+                let marks = self.marks();
+                self.entries.retain(|e| e.rel.components().nth(1).is_none());
+                self.refilter(hidden, marks);
+            }
+        }
+        if (old.mode, old.sort, old.group) != (look.mode, look.sort, look.group) {
+            self.resort(hidden);
+        }
+        self.arrange_again();
+    }
+
+    /// Opens or closes a folder inside the tree.
+    pub fn toggle(&mut self, rel: &Path, hidden: bool) {
+        if self.open.contains(rel) {
+            self.open.retain(|o| !o.starts_with(rel));
+            let marks = self.marks();
+            self.entries.retain(|e| e.rel == rel || !e.rel.starts_with(rel));
+            self.refilter(hidden, marks);
+        } else {
+            self.open.insert(rel.into());
+            self.start_load();
+        }
+    }
+
+    /// Fits the items into the space there is.
+    pub fn fit(&mut self, room: egui::Vec2, row: f32) {
+        self.room = (room, row);
+        self.arrange_again();
+    }
+
+    fn arrange_again(&mut self) {
+        self.grid = Grid::new(self.look.mode, self.room.0, self.room.1, self.look.zoom, &self.sections, self.view.len());
+    }
+
+    fn add_sizes(&self, entries: &mut [Entry]) {
+        if !self.sizes.is_empty() {
+            for e in entries.iter_mut().filter(|e| e.is_dir) {
+                e.size = self.sizes.get(&e.rel).copied().unwrap_or(0);
+            }
+        }
+    }
+
+    /// Works out the size of every folder that doesn't have one yet, and takes in the results.
+    pub fn measure(&mut self, hidden: bool) {
+        if !self.measure {
+            self.measuring = None;
+            self.unmeasured = true;
+            return;
+        }
+        if let Some(m) = &self.measuring {
+            let before = self.sizes.len();
+            let done = loop {
+                match m.sizes.try_recv() {
+                    Ok((rel, n)) => drop(self.sizes.insert(rel, n)),
+                    Err(e) => break e == mpsc::TryRecvError::Disconnected,
+                }
+            };
+            if self.sizes.len() > before {
+                let mut entries = std::mem::take(&mut self.entries);
+                self.add_sizes(&mut entries);
+                self.entries = entries;
+                self.largest = self.view.iter().map(|&i| self.entries[i].size).max().unwrap_or(0);
+                self.stats.set(None);
+            }
+            if done {
+                self.measuring = None;
+                if self.look.sort.by == Column::Size {
+                    self.resort(hidden);
+                }
+            }
+        } else if std::mem::take(&mut self.unmeasured) && self.search.is_none() {
+            let todo: Vec<_> =
+                self.entries.iter().filter(|e| e.is_dir && !e.is_link && !self.sizes.contains_key(&e.rel)).map(|e| e.rel.clone()).collect();
+            if todo.is_empty() {
+                return;
+            }
+            let (tx, sizes) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (dir, ctx, s) = (self.dir.clone(), self.ctx.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut last = Instant::now();
+                for rel in todo {
+                    let mut sum = 0;
+                    crate::preview::add_up(&dir.join(&rel), &s, &mut |n| sum += n);
+                    if s.load(Ordering::Relaxed) || tx.send((rel, sum)).is_err() {
+                        return;
+                    }
+                    if last.elapsed() > Duration::from_millis(200) {
+                        last = Instant::now();
+                        ctx.request_repaint();
+                    }
+                }
+                drop(tx);
+                ctx.request_repaint();
+            });
+            self.measuring = Some(Measuring { sizes, stop });
         }
     }
 
@@ -260,6 +416,22 @@ impl Tab {
                 self.view = hits.into_iter().map(|(_, i)| i).collect();
             }
         }
+        self.sections.clear();
+        let grouped = self.look.group != Group::None && matches!(self.look.mode, Mode::List | Mode::Grid);
+        if grouped && !deep && self.query.trim().is_empty() {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let mut keyed: Vec<_> = self.view.iter().map(|&i| (listing::group(&self.entries[i], self.look.group, now), i)).collect();
+            keyed.sort_by_key(|((order, _), _)| *order);
+            for (n, ((_, title), _)) in keyed.iter().enumerate() {
+                match self.sections.last_mut() {
+                    Some(s) if s.title == *title => s.len += 1,
+                    _ => self.sections.push(Section { title: (*title).into(), start: n, len: 1 }),
+                }
+            }
+            self.view = keyed.into_iter().map(|(_, i)| i).collect();
+        }
+        self.arrange_again();
+        self.largest = self.view.iter().map(|&i| self.entries[i].size).max().unwrap_or(0);
         let find = |rel: PathBuf| self.view.iter().position(|&i| self.entries[i].rel == rel);
         self.cursor = marks.cursor.and_then(find);
         // If the file is gone, stay near where it was.
@@ -335,6 +507,38 @@ impl Tab {
         self.reveal = true;
     }
 
+    /// Moves the way an arrow key points.
+    pub fn press(&mut self, way: Way, extend: bool) {
+        if let Some(last) = self.view.len().checked_sub(1) {
+            let i = self.cursor.map_or(self.anchor, |c| self.grid.step(c, way));
+            self.click(i.min(last), false, extend);
+            self.reveal = true;
+        }
+    }
+
+    /// In the tree, right opens a folder or goes into it, and left closes it or goes to its parent.
+    pub fn branch(&mut self, right: bool, hidden: bool) {
+        let Some((c, e)) = self.cursor.and_then(|c| Some((c, self.row(c)?.clone()))) else { return self.press(Way::Down, false) };
+        let open = self.open.contains(&e.rel);
+        if e.is_dir && open != right {
+            self.toggle(&e.rel, hidden);
+        } else if right && open {
+            self.press(Way::Down, false);
+        } else if !right
+            && let Some(up) = e.rel.parent()
+            && let Some(i) = self.view[..c].iter().rposition(|&i| self.entries[i].rel == up)
+        {
+            self.click(i, false, false);
+            self.reveal = true;
+        }
+    }
+
+    /// Selects what a rectangle drawn with the mouse touches, on top of what was selected before.
+    pub fn touch(&mut self, rows: &[usize], before: &HashSet<PathBuf>) {
+        self.selected = before.iter().cloned().chain(rows.iter().filter_map(|&i| self.row(i).map(|e| e.rel.clone()))).collect();
+        self.stats.set(None);
+    }
+
     pub fn select_all(&mut self) {
         self.selected = self.view.iter().map(|&i| self.entries[i].rel.clone()).collect();
         self.stats.set(None);
@@ -388,7 +592,7 @@ mod tests {
         t.click(1, false, false);
         t.set_entries(entries(&["a", "b", "c", "d"]), false);
         assert_eq!((t.cursor, t.anchor, t.stats().count), (Some(2), 2, 1));
-        t.resort(false, Sort { by: listing::Column::Name, down: true });
+        t.set_look(Look { sort: listing::Sort { by: Column::Name, down: true }, ..t.look }, false);
         assert_eq!((&*t.row(t.cursor.unwrap()).unwrap().text, t.anchor), ("c", 1));
     }
 
@@ -410,6 +614,32 @@ mod tests {
         let mut t = tab(&["a", "a/b", "ab"]);
         t.select_all();
         assert_eq!(t.selection(), [PathBuf::from("/nowhere/a"), "/nowhere/ab".into()]);
+    }
+
+    #[test]
+    fn grouping_keeps_the_cursor_and_order() {
+        let mut t = tab(&["a.txt", "b.png", "c.txt", "d.zip"]);
+        t.click(2, false, false);
+        t.set_look(Look { group: Group::Kind, ..t.look }, false);
+        let shown: Vec<_> = (0..4).map(|i| t.row(i).unwrap().text.clone()).collect();
+        assert_eq!((shown, t.cursor), (["b.png", "a.txt", "c.txt", "d.zip"].map(String::from).into(), Some(2)));
+        assert_eq!(
+            t.sections.iter().map(|s| (&*s.title, s.start, s.len)).collect::<Vec<_>>(),
+            [("Pictures", 0, 1), ("Documents", 1, 2), ("Archives", 3, 1)]
+        );
+        t.query = "c".into();
+        t.query_changed(false);
+        assert!(t.sections.is_empty());
+    }
+
+    #[test]
+    fn leaving_the_tree_closes_its_folders() {
+        let mut t = tab(&["a", "a/b", "c"]);
+        t.look.mode = Mode::Tree;
+        t.open.insert("a".into());
+        t.click(2, false, false);
+        t.set_look(Look::default(), false);
+        assert_eq!((t.view.len(), t.cursor, t.open.len()), (2, Some(1), 0));
     }
 
     #[test]

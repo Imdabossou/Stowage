@@ -260,7 +260,7 @@ impl App {
                 folder.clone_from(&parent);
                 inside.clear();
                 let c = ctx.clone();
-                *loading = Some(listing::load(parent, move || c.request_repaint()));
+                *loading = Some(listing::load(parent, vec![], move || c.request_repaint()));
             }
             if let Some(l) = loading.as_ref().and_then(|r| r.try_recv().ok()) {
                 *loading = None;
@@ -413,6 +413,8 @@ impl App {
             if ui.checkbox(&mut hidden, "Show hidden files").changed() {
                 self.todo.push(Todo::Run(Action::Hidden));
             }
+            ui.checkbox(&mut self.config.folder_sizes, "Show how much is in each folder")
+                .on_hover_text("Reads everything inside them, which can take a while");
             if ui.button("Open folders with Stowage").on_hover_text("Makes it the default file manager and adds it to the app menu").clicked() {
                 *note = "Asking the system…".into();
                 self.background(|| {

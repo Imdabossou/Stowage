@@ -6,18 +6,88 @@ use crate::listing::Sort;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Mode {
+    #[default]
+    List,
+    Tree,
+    Columns,
+    Grid,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Group {
+    #[default]
+    None,
+    Kind,
+    Date,
+    Size,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub mode: Mode,
+    pub sort: Sort,
+    pub group: Group,
+    /// How big pictures are in the grid.
+    pub zoom: f32,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look { mode: Mode::List, sort: Sort::default(), group: Group::None, zoom: 96.0 }
+    }
+}
+
+/// One folder's own look.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Rule {
+    pub look: Look,
+    /// Also for the folders inside it.
+    pub below: bool,
+}
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// "light", "dark", or empty to follow the system.
     pub theme: String,
     pub hidden: bool,
-    pub sort: Sort,
+    /// How folders look unless a rule says otherwise.
+    pub look: Look,
+    pub rules: BTreeMap<PathBuf, Rule>,
+    /// The panel on the right.
+    pub preview: bool,
+    /// Work out how much is in each folder. Off by default: it reads everything below.
+    pub folder_sizes: bool,
     pub keys: Keys,
     pub pins: Vec<PathBuf>,
     pub recent: Vec<PathBuf>,
     pub layout: Option<Node>,
     pub panes: SavedPanes,
+}
+
+impl Config {
+    /// The folder whose rule decides how `dir` looks.
+    pub fn rule_for(&self, dir: &std::path::Path) -> Option<PathBuf> {
+        if self.rules.contains_key(dir) {
+            return Some(dir.into());
+        }
+        dir.ancestors().skip(1).find(|a| self.rules.get(*a).is_some_and(|r| r.below)).map(PathBuf::from)
+    }
+
+    pub fn look_of(&self, dir: &std::path::Path) -> Look {
+        self.rule_for(dir).map_or(self.look, |r| self.rules[&r].look)
+    }
+
+    /// Changes the look wherever this folder gets it from.
+    pub fn change_look(&mut self, dir: &std::path::Path, change: impl FnOnce(&mut Look)) {
+        match self.rule_for(dir) {
+            Some(r) => change(&mut self.rules.get_mut(&r).unwrap().look),
+            None => change(&mut self.look),
+        }
+    }
 }
 
 /// The folders open in each pane, and which one is in front.
@@ -57,4 +127,22 @@ pub fn save(json: &str) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
     std::fs::write(&tmp, json)?;
     std::fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn the_nearest_rule_decides() {
+        let mut c = Config::default();
+        let rule = |mode, below| Rule { look: Look { mode, ..Look::default() }, below };
+        c.rules.insert("/p".into(), rule(Mode::Grid, true));
+        c.rules.insert("/p/a".into(), rule(Mode::Tree, false));
+        let mode = |c: &Config, d: &str| c.look_of(Path::new(d)).mode;
+        assert_eq!(["/", "/p", "/p/a", "/p/a/b", "/px"].map(|d| mode(&c, d)), [Mode::List, Mode::Grid, Mode::Tree, Mode::Grid, Mode::List]);
+        c.change_look(Path::new("/p/a/b"), |l| l.mode = Mode::Columns);
+        assert_eq!(["/p", "/p/x", "/q"].map(|d| mode(&c, d)), [Mode::Columns, Mode::Columns, Mode::List]);
+    }
 }

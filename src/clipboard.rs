@@ -37,10 +37,11 @@ fn decode(s: &str) -> PathBuf {
     std::ffi::OsString::from_vec(out).into()
 }
 
+/// Written the way GTK and Qt do it, because thumbnails are looked up by this.
 pub fn uri(p: &Path) -> String {
     let mut s = String::from("file://");
     for &b in p.as_os_str().as_bytes() {
-        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+        if b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&b) {
             s.push(b as char);
         } else {
             s.push_str(&format!("%{b:02X}"));

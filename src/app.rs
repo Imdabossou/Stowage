@@ -4,25 +4,29 @@ mod dialogs;
 mod drops;
 mod files;
 mod helpers;
+mod inspector;
 mod sidebar;
 
 use self::helpers::*;
 use crate::clipboard;
-use crate::config::{self, Config, SavedPanes};
+use crate::config::{self, Config, Group, Mode, Rule, SavedPanes};
 use crate::desktop::{self, Programs};
 use crate::dnd::{self, Dnd};
 use crate::drives;
+use crate::grid::Way;
 use crate::keys::{Action, Shortcut};
 use crate::layout::{Node, Zone};
-use crate::listing::{self, Column, Place, Watch, fmt_size, fmt_time};
+use crate::listing::{self, Column, Entry, Place, Watch, fmt_size, fmt_time};
 use crate::ops::{Clash, Job, Outcome, Record, Worker};
+use crate::preview::Preview;
 use crate::search::score;
 use crate::tab::Tab;
 use crate::theme::{self, Palette, palette};
+use crate::thumbs::{self, Thumb, Thumbs};
 use eframe::egui::{
     self, Align, Align2, Color32, DragAndDrop, Event, FontId, Key, Layout, Pos2, Rect, RichText, Sense, Stroke, UiBuilder, pos2, vec2,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -166,6 +170,12 @@ pub struct App {
     programs: Programs,
     programs_read: Option<Instant>,
     dnd: Option<Dnd>,
+    thumbs: Thumbs,
+    preview: Option<Preview>,
+    /// What to preview next, and since when it's been selected.
+    preview_next: Option<(PathBuf, i64, Instant)>,
+    /// A rectangle being drawn to select with: its tab, its first corner, and what was selected before.
+    band: Option<(u64, Pos2, HashSet<PathBuf>)>,
     /// Files from another program are being held here.
     over: Option<Pos2>,
     /// Files from another program that were let go here.
@@ -189,6 +199,8 @@ impl App {
         let ctx = &cc.egui_ctx;
         crate::system_accent::start(ctx);
         theme::apply(ctx);
+        // Ctrl and plus change the size of the icons instead.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let config::Read { mut config, problem, may_save } = config::load();
         set_theme(ctx, theme_flag.as_deref().unwrap_or(&config.theme));
         let wake = |ctx: &egui::Context| {
@@ -217,6 +229,10 @@ impl App {
             programs_read: None,
             dnd: Dnd::new(cc, wake(ctx)),
             over: None,
+            thumbs: Thumbs::start(ctx),
+            preview: None,
+            preview_next: None,
+            band: None,
             arrived: vec![],
             handed_over: false,
             ctx: ctx.clone(),
@@ -279,7 +295,7 @@ impl App {
     // ---- Background results -------------------------------------------------------------
 
     fn poll(&mut self, ctx: &egui::Context) {
-        let (hidden, sort) = (self.config.hidden, self.config.sort);
+        let hidden = self.config.hidden;
         while let Ok(out) = self.worker.done.try_recv() {
             self.finished(out);
         }
@@ -294,12 +310,18 @@ impl App {
             let w = self.watch.lock().unwrap();
             for p in self.panes.values_mut() {
                 for t in &mut p.tabs {
-                    t.poll(hidden, sort);
+                    t.set_look(self.config.look_of(&t.dir), hidden);
+                    t.poll(hidden);
                 }
                 let t = p.tab();
-                dirs.push(t.dir.clone());
-                if !t.busy() && !t.searching() && w.stamps.get(&t.dir).is_some_and(|s| *s != t.stamp && t.answered != Some(*s)) {
-                    t.answered = w.stamps.get(&t.dir).copied();
+                t.measure = self.config.folder_sizes;
+                t.measure(hidden);
+                let shown: Vec<PathBuf> = std::iter::once(t.dir.clone()).chain(t.open.iter().map(|o| t.dir.join(o))).collect();
+                let news = |d: &PathBuf| w.stamps.get(d).is_some_and(|s| t.stamps.get(d) != Some(s) && t.answered.get(d) != Some(s));
+                let changed = !t.busy() && !t.searching() && shown.iter().any(news);
+                dirs.extend(shown.iter().cloned());
+                if changed {
+                    t.answered = shown.into_iter().filter_map(|d| w.stamps.get(&d).map(|s| (d, *s))).collect();
                     t.reload(hidden);
                 }
             }
@@ -377,6 +399,7 @@ impl App {
             self.config.layout = None;
             self.config.recent.retain(|p| p.to_str().is_some());
             self.config.pins.retain(|p| p.to_str().is_some());
+            self.config.rules.retain(|p, _| p.to_str().is_some());
             serde_json::to_string_pretty(&self.config).ok()
         })
     }
@@ -422,7 +445,8 @@ impl App {
             let t = p.tab();
             // The worker reports real paths, so compare names within this folder only.
             let real = std::path::absolute(&t.dir).unwrap_or_else(|_| t.dir.clone());
-            t.want = out.created.iter().filter(|c| c.parent() == Some(&real)).filter_map(|c| c.file_name().map(PathBuf::from)).collect();
+            t.want = out.created.iter().filter_map(|c| c.strip_prefix(&real).ok().map(PathBuf::from)).collect();
+            t.sizes.clear();
             t.reload(hidden);
         }
         match out.errors.len() {
@@ -556,7 +580,7 @@ impl App {
     }
 
     fn run(&mut self, a: Action, ctx: &egui::Context) {
-        let (hidden, sort) = (self.config.hidden, self.config.sort);
+        let hidden = self.config.hidden;
         let dir = self.tab().dir.clone();
         match a {
             Action::Palette | Action::GoTo => {
@@ -573,7 +597,10 @@ impl App {
             Action::Forward => self.tab().step(false),
             Action::Up => self.tab().up(),
             Action::Home => self.go(home()),
-            Action::Refresh => self.tab().reload(hidden),
+            Action::Refresh => {
+                self.tab().sizes.clear();
+                self.tab().reload(hidden);
+            }
             Action::NewTab => self.new_tab(dir, ctx),
             Action::CloseTab => {
                 let i = self.panes[&self.focus].active;
@@ -648,9 +675,15 @@ impl App {
             Action::Hidden => {
                 self.config.hidden = !hidden;
                 for t in self.panes.values_mut().flat_map(|p| &mut p.tabs) {
-                    if t.searching() { t.reload(!hidden) } else { t.resort(!hidden, sort) }
+                    if t.searching() { t.reload(!hidden) } else { t.resort(!hidden) }
                 }
             }
+            Action::ViewList => self.config.change_look(&dir, |l| l.mode = Mode::List),
+            Action::ViewTree => self.config.change_look(&dir, |l| l.mode = Mode::Tree),
+            Action::ViewColumns => self.config.change_look(&dir, |l| l.mode = Mode::Columns),
+            Action::ViewGrid => self.config.change_look(&dir, |l| l.mode = Mode::Grid),
+            Action::ZoomIn | Action::ZoomOut => self.zoom(&dir, if a == Action::ZoomIn { 1.25 } else { 0.8 }),
+            Action::Preview => self.config.preview = !self.config.preview,
             Action::Pin => {
                 if self.config.pins.contains(&dir) {
                     self.config.pins.retain(|p| *p != dir);
@@ -666,6 +699,17 @@ impl App {
             }
             Action::Settings => self.ask(Dialog::Settings { recording: None, note: String::new() }),
         }
+    }
+
+    /// Changes the size of the icons, switching to icons first if needed.
+    fn zoom(&mut self, dir: &Path, by: f32) {
+        self.config.change_look(dir, |l| {
+            if l.mode == Mode::Grid {
+                l.zoom = (l.zoom * by).clamp(40.0, 400.0);
+            } else if by > 1.0 {
+                l.mode = Mode::Grid;
+            }
+        });
     }
 
     fn copy(&mut self, cut: bool, ctx: &egui::Context) {
@@ -715,7 +759,6 @@ impl App {
         let mut events = ctx.input_mut(|i| std::mem::take(&mut i.events));
         let actions = self.config.keys.take(&mut events, in_box);
         let hidden = self.config.hidden;
-        let page = 20;
         // With no text selected in the box, copy and cut mean the files.
         let text_chosen =
             in_box && egui::text_edit::TextEditState::load(ctx, query_box).and_then(|s| s.cursor.char_range()).is_some_and(|r| !r.is_empty());
@@ -739,10 +782,18 @@ impl App {
             Event::Key { key, pressed: true, modifiers: m, .. } if !m.alt => {
                 let t = self.tab();
                 match key {
-                    Key::ArrowDown => t.move_cursor(1, m.shift),
-                    Key::ArrowUp => t.move_cursor(-1, m.shift),
-                    Key::PageDown => t.move_cursor(page, m.shift),
-                    Key::PageUp => t.move_cursor(-page, m.shift),
+                    Key::ArrowDown => t.press(Way::Down, m.shift),
+                    Key::ArrowUp => t.press(Way::Up, m.shift),
+                    Key::PageDown => t.press(Way::PageDown, m.shift),
+                    Key::PageUp => t.press(Way::PageUp, m.shift),
+                    Key::ArrowLeft | Key::ArrowRight if !in_box => {
+                        let right = *key == Key::ArrowRight;
+                        match t.look.mode {
+                            Mode::List => return true,
+                            Mode::Tree => t.branch(right, hidden),
+                            _ => t.press(if right { Way::Right } else { Way::Left }, m.shift),
+                        }
+                    }
                     Key::Home if !in_box => t.move_cursor(isize::MIN, m.shift),
                     Key::End if !in_box => t.move_cursor(isize::MAX, m.shift),
                     Key::Enter => {
@@ -829,7 +880,7 @@ impl eframe::App for App {
         }
         self.keyboard(&ctx);
         self.drop_rows.clear();
-        let sort = self.config.sort;
+        self.thumbs.begin(&ctx);
         let pal = palette(ui);
         let bare = egui::Frame::new().fill(pal.bg);
         egui::Panel::bottom("status").frame(bare.inner_margin(egui::Margin::symmetric(12, 6))).exact_size(38.0).show(ui, |ui| self.status(ui));
@@ -838,6 +889,13 @@ impl eframe::App for App {
             .default_size(190.0)
             .size_range(130.0..=340.0)
             .show(ui, |ui| self.sidebar(ui));
+        if self.config.preview {
+            egui::Panel::right("preview")
+                .frame(bare.inner_margin(egui::Margin { left: 8, right: 12, top: 12, bottom: 6 }))
+                .default_size(280.0)
+                .size_range(180.0..=900.0)
+                .show(ui, |ui| self.inspector(ui));
+        }
         egui::CentralPanel::default().frame(bare.inner_margin(egui::Margin { left: 6, right: 10, top: 10, bottom: 0 })).show(ui, |ui| {
             let mut rects = vec![];
             self.tree.place(ui, ui.max_rect(), egui::Id::unique("splits"), &mut rects);
@@ -846,11 +904,6 @@ impl eframe::App for App {
             }
             self.drops(ui, &rects);
         });
-        if self.config.sort != sort {
-            for t in self.panes.values_mut().flat_map(|p| &mut p.tabs) {
-                t.resort(self.config.hidden, self.config.sort);
-            }
-        }
         self.dialogs(&ctx);
         self.do_todo(&ctx);
     }
