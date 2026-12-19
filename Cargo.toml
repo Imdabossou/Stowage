@@ -1,6 +1,6 @@
 [package]
 name = "stowage"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A fast, keyboard-friendly file manager for Linux with panes, tabs and fuzzy search"
 license = "GPL-3.0-or-later"
