@@ -13,6 +13,11 @@ impl App {
         let pal = palette(ui);
         let hidden = self.config.hidden;
         let t = self.tab();
+        if t.drives() {
+            ui.heading("This computer");
+            ui.weak("Open a drive to see what's on it.");
+            return;
+        }
         let chosen = t.stats();
         if chosen.count > 1 {
             ui.heading(format!("{} selected", count(chosen.count, "item")));

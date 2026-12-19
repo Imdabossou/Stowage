@@ -526,3 +526,42 @@ fn a_second_name_for_the_same_file_is_never_lost() {
     assert!(!out.errors.is_empty() && out.record.is_none());
     assert_eq!(names(t.path()), ["A", "a"]);
 }
+
+#[test]
+fn the_trash_only_takes_things_in_properly_and_gives_them_back() {
+    if !trash_sandbox() {
+        return;
+    }
+    let t = dir();
+    let f = t.path().join("put back.txt");
+    write(&f, "mine");
+    let bin = trash_dir().unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let held = |s: &str| names(&bin).into_iter().find(|n| read_opt(&bin.join(n)) == Some(s.into())).map(|n| bin.join(n));
+    // Copying in would leave something that can never be put back.
+    assert_eq!(go(Job::Copy { items: vec![f.clone()], dest: bin.clone(), clash: None }).errors.len(), 1);
+    assert!(go(Job::Move { items: vec![f.clone()], dest: bin.clone(), clash: None }).errors.is_empty());
+    let there = held("mine").expect("it's in the Trash");
+    assert!(!f.exists());
+    assert_eq!(go(Job::Trash(vec![there.clone()])).errors.len(), 1, "once is enough");
+    assert_eq!(go(Job::Rename { from: there.clone(), name: "x".into() }).errors.len(), 1);
+    // Something took its name meanwhile: that stays.
+    write(&f, "newer");
+    assert_eq!(go(Job::PutBack(vec![there.clone()])).errors.len(), 1);
+    assert_eq!((read(&f), read(&there)), ("newer".into(), "mine".into()));
+    fs::remove_file(&f).unwrap();
+    let out = go(Job::PutBack(vec![there.clone()]));
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!((read(&f), there.exists(), out.record.is_some()), ("mine".into(), false, true));
+}
+
+fn read_opt(p: &Path) -> Option<String> {
+    fs::read_to_string(p).ok()
+}
+
+#[test]
+fn renaming_many_leaves_the_trash_alone() {
+    let Some(f) = trash_dir().map(|t| t.join("nothing like this is here")) else { return };
+    let out = go(Job::RenameMany(vec![(f, "x".into())]));
+    assert_eq!(out.errors, ["That can't be done in the Trash."]);
+}

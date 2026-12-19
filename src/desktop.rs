@@ -1,6 +1,7 @@
 //! The programs installed on this computer: which ones open a file, and the extra actions they
 //! add to file managers.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -33,11 +34,16 @@ pub struct Programs {
     endings: HashMap<String, String>,
     names: HashMap<String, String>,
     parents: HashMap<String, Vec<String>>,
+    /// Icons for types that don't use their own name, and for whole families of types.
+    icons: HashMap<String, String>,
+    families: HashMap<String, String>,
+    /// Types in words, as they're asked for.
+    words: RefCell<HashMap<String, String>>,
 }
 
-type Section = HashMap<String, String>;
+pub type Section = HashMap<String, String>;
 
-fn sections(text: &str) -> HashMap<String, Section> {
+pub fn sections(text: &str) -> HashMap<String, Section> {
     let mut out: HashMap<String, Section> = HashMap::new();
     let mut now = String::new();
     for l in text.lines().map(str::trim) {
@@ -52,7 +58,7 @@ fn sections(text: &str) -> HashMap<String, Section> {
     out
 }
 
-fn list(s: Option<&String>) -> Vec<String> {
+pub fn list(s: Option<&String>) -> Vec<String> {
     s.map(|s| s.split([';', ',']).map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()).unwrap_or_default()
 }
 
@@ -68,7 +74,7 @@ fn langs() -> Vec<String> {
     vec![full, short]
 }
 
-fn data_dirs() -> Vec<PathBuf> {
+pub fn data_dirs() -> Vec<PathBuf> {
     let more = std::env::var("XDG_DATA_DIRS").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     dirs::data_dir().into_iter().chain(more.split(':').map(PathBuf::from)).collect()
 }
@@ -136,6 +142,11 @@ impl Programs {
             }
             for (a, b) in read("subclasses").lines().filter_map(|l| l.split_once(' ')) {
                 p.parents.entry(a.into()).or_default().push(b.into());
+            }
+            for (file, into) in [("icons", &mut p.icons), ("generic-icons", &mut p.families)] {
+                for (t, i) in read(file).lines().filter_map(|l| l.split_once(':')) {
+                    into.entry(t.into()).or_insert_with(|| i.into());
+                }
             }
         }
         p.read_choices();
@@ -217,6 +228,37 @@ impl Programs {
         }
         // The longest ending wins: `tar.gz` before `gz`.
         name.match_indices('.').find_map(|(i, _)| self.endings.get(&name[i + 1..])).cloned().unwrap_or_else(|| "application/octet-stream".into())
+    }
+
+    /// Names to look for in the icon theme, the best one first.
+    pub fn icon(&self, kind: &str) -> String {
+        let family = format!("{}-x-generic", kind.split('/').next().unwrap_or(kind));
+        let family = self.families.get(kind).unwrap_or(&family);
+        let own = kind.replace('/', "-");
+        let named = self.icons.get(kind).map(|i| format!("{i} ")).unwrap_or_default();
+        format!("{named}{own} {family} unknown")
+    }
+
+    /// A type in words, like "PNG image", in the user's language if the system knows it.
+    pub fn describe(&self, kind: &str, ending: &str) -> String {
+        if kind == "inode/directory" {
+            return "Folder".into();
+        }
+        if kind == "application/octet-stream" {
+            return if ending.is_empty() { "File".into() } else { format!("{} file", ending.to_uppercase()) };
+        }
+        if let Some(w) = self.words.borrow().get(kind) {
+            return w.clone();
+        }
+        let text = data_dirs().iter().find_map(|d| std::fs::read_to_string(d.join(format!("mime/{kind}.xml"))).ok()).unwrap_or_default();
+        let comment = |start: &str| text.split_once(start).and_then(|(_, r)| r.split_once("</comment>")).map(|(w, _)| w.to_string());
+        let found = langs().iter().filter(|l| !l.is_empty()).find_map(|l| comment(&format!("<comment xml:lang=\"{l}\">")));
+        let w = found.or_else(|| comment("<comment>")).unwrap_or_else(|| kind.into());
+        let w = w.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'");
+        let mut c = w.chars();
+        let w = c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect());
+        self.words.borrow_mut().insert(kind.into(), w.clone());
+        w
     }
 
     fn lineage(&self, t: &str) -> Vec<String> {
@@ -399,16 +441,70 @@ pub fn set_default(id: &str, t: &str) -> Result<(), String> {
     }
 }
 
-/// Adds Stowage to the app menu and makes it the program that opens folders.
+const FOLDERS: &str = "inode/directory";
+
+/// What opens folders now, if that isn't Stowage.
+pub fn folder_program() -> Option<String> {
+    let o = Command::new("xdg-mime").args(["query", "default", FOLDERS]).output().ok()?;
+    let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (!id.is_empty() && id != "stowage.desktop").then_some(id)
+}
+
+fn service_file() -> Option<PathBuf> {
+    Some(dirs::data_dir()?.join("dbus-1/services/org.freedesktop.FileManager1.service"))
+}
+
+/// The session only notices new services when it's told to look.
+fn reload_services() {
+    let call =
+        || zbus::blocking::Connection::session()?.call_method(Some("org.freedesktop.DBus"), "/", Some("org.freedesktop.DBus"), "ReloadConfig", &());
+    let _: zbus::Result<_> = call();
+}
+
+/// This program's file. Once it's been replaced by an update, the system puts " (deleted)" after it.
+pub fn own_file() -> std::io::Result<PathBuf> {
+    let p = std::env::current_exe()?;
+    let new = p.to_str().and_then(|s| s.strip_suffix(" (deleted)")).map(PathBuf::from).filter(|n| n.is_file());
+    Ok(new.unwrap_or(p))
+}
+
+fn ours(service: &Path) -> bool {
+    std::fs::read_to_string(service).is_ok_and(|t| t.contains("stowage") && t.contains("--service"))
+}
+
+/// Adds Stowage to the app menu, and makes it the program that opens folders and answers
+/// "show in folder" from other programs.
 pub fn become_default() -> Result<(), String> {
     let data = dirs::data_dir().ok_or("there's no home folder")?;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe = exe.to_str().filter(|e| !e.contains(['"', '\\', '`', '$', '%'])).ok_or("the program is in a folder with an unusual name")?;
-    let entry = include_str!("../packaging/stowage.desktop").replace("Exec=stowage", &format!("Exec=\"{exe}\""));
+    let exe = own_file().map_err(|e| e.to_string())?;
+    let exe = exe.to_str().filter(|e| !e.contains(['"', '\\', '`', '$', '%', '\n'])).ok_or("the program is in a folder with an unusual name")?;
+    // Only in quotes if it has to be: xdg-mime passes over programs that are.
+    let plain = exe.chars().all(|c| c.is_alphanumeric() || "/._-+".contains(c));
+    let exe = if plain { exe.to_string() } else { format!("\"{exe}\"") };
+    let entry = include_str!("../packaging/stowage.desktop").replace("Exec=stowage", &format!("Exec={exe}"));
     let write = |p: PathBuf, b: &[u8]| std::fs::create_dir_all(p.parent().unwrap()).and_then(|()| std::fs::write(p, b)).map_err(|e| e.to_string());
     write(data.join("icons/hicolor/256x256/apps/stowage.png"), include_bytes!("../assets/stowage.png"))?;
     write(data.join("applications/stowage.desktop"), entry.as_bytes())?;
-    set_default("stowage.desktop", "inode/directory")
+    set_default("stowage.desktop", FOLDERS)?;
+    let service = format!("[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec={exe} --service\n");
+    let file = service_file().ok_or("there's no home folder")?;
+    if file.exists() && !ours(&file) {
+        std::fs::rename(&file, file.with_extension("before-stowage")).map_err(|e| e.to_string())?;
+    }
+    write(file, service.as_bytes())?;
+    reload_services();
+    Ok(())
+}
+
+/// Hands folders back to the program that opened them before.
+pub fn give_back(previous: &str) -> Result<(), String> {
+    set_default(previous, FOLDERS)?;
+    if let Some(f) = service_file().filter(|f| ours(f)) {
+        let old = f.with_extension("before-stowage");
+        if old.exists() { std::fs::rename(old, f) } else { std::fs::remove_file(f) }.map_err(|e| e.to_string())?;
+    }
+    reload_services();
+    Ok(())
 }
 
 #[cfg(test)]

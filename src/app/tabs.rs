@@ -15,7 +15,10 @@ impl App {
         let ctx = self.ctx.clone();
         self.panes.clear();
         for (id, (dirs, active)) in panes {
-            let tabs: Vec<_> = dirs.into_iter().map(|d| Tab::new(self.id(), d, &ctx)).collect();
+            let mut tabs: Vec<_> = dirs.into_iter().map(|d| Tab::new(self.id(), d, &ctx)).collect();
+            for t in &mut tabs {
+                t.locked = self.config.locked.contains(&t.dir);
+            }
             self.panes.insert(id, Pane { active: active.min(tabs.len() - 1), tabs });
             self.next = self.next.max(id + 1);
         }
@@ -67,6 +70,9 @@ impl App {
         let Some(p) = self.panes.get_mut(&pane) else { return };
         if i >= p.tabs.len() || (p.tabs.len() == 1 && only) {
             return;
+        }
+        if p.tabs[i].locked {
+            return self.say("This tab is locked. Unlock it to close it.");
         }
         let t = p.tabs.remove(i);
         if p.active > i || p.active == p.tabs.len() {

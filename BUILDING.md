@@ -50,4 +50,6 @@ Pushing a `v*` tag runs the checks and publishes a `.tar.gz` as a release.
 | `src/config.rs` | `~/.config/stowage/config.json` |
 | `src/app.rs`, `src/app/` | The window, dialogs and settings |
 | `src/theme.rs`, `src/system_accent.rs` | Light, dark and the system accent colour |
+| `src/plasma.rs`, `src/icons.rs` | Plasma's colours and font, and the icon theme |
+| `src/service.rs` | Answers "show in folder" from other programs |
 | `vendor/` | Two libraries with a fix. See [vendor/README.md](vendor/README.md) |

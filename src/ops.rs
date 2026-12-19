@@ -37,6 +37,10 @@ pub enum Job {
         clash: Option<Clash>,
     },
     Trash(Vec<PathBuf>),
+    /// Takes items out of the Trash, back to where they were. The paths are inside the Trash.
+    PutBack(Vec<PathBuf>),
+    /// Deletes everything in the Trash for good. Only ever after asking.
+    EmptyTrash,
     Rename {
         from: PathBuf,
         name: OsString,
@@ -189,6 +193,8 @@ fn describe(job: &Job, active: bool) -> String {
         Job::Copy { items, dest, .. } => format!("{} {} to {}", verb("Copying", "Copied"), what(items), name_of(dest)),
         Job::Move { items, dest, .. } => format!("{} {} to {}", verb("Moving", "Moved"), what(items), name_of(dest)),
         Job::Trash(items) => format!("{} {} to the Trash", verb("Moving", "Moved"), what(items)),
+        Job::PutBack(items) => format!("{} {} back", verb("Putting", "Put"), what(items)),
+        Job::EmptyTrash => verb("Emptying the Trash", "Emptied the Trash").into(),
         Job::Rename { from, name } => {
             format!("{} \u{201c}{}\u{201d} to \u{201c}{}\u{201d}", verb("Renaming", "Renamed"), name_of(from), name.to_string_lossy())
         }
@@ -211,8 +217,39 @@ pub fn run(job: Job, p: &Progress) -> Outcome {
 }
 
 fn run_job(job: Job, p: &Progress) -> Outcome {
+    // Files put into the Trash need a note of where they came from, so they're never just moved there.
+    let job = match job {
+        Job::Move { items, dest, .. } if in_trash(&dest) => Job::Trash(items),
+        j => j,
+    };
     let mut out = Outcome { label: describe(&job, false), ..Default::default() };
     let mut steps = vec![];
+    // The page with all drives isn't a folder.
+    if let Job::Copy { dest: d, .. }
+    | Job::Move { dest: d, .. }
+    | Job::Extract { dest: d, .. }
+    | Job::Compress { dest: d, .. }
+    | Job::NewFolder { dir: d, .. }
+    | Job::NewFile { dir: d, .. } = &job
+        && d.is_relative()
+    {
+        out.errors.push("Open a drive or folder first. Files can't be kept here.".into());
+        return out;
+    }
+    let barred = match &job {
+        Job::Copy { dest: d, .. }
+        | Job::Extract { dest: d, .. }
+        | Job::Compress { dest: d, .. }
+        | Job::NewFolder { dir: d, .. }
+        | Job::NewFile { dir: d, .. }
+        | Job::Rename { from: d, .. } => in_trash(d),
+        Job::RenameMany(v) => v.iter().any(|(f, _)| in_trash(f)),
+        _ => false,
+    };
+    if barred {
+        out.errors.push("That can't be done in the Trash.".into());
+        return out;
+    }
     match job {
         Job::Copy { .. } | Job::Move { .. } => transfer(job, p, &mut steps, &mut out),
         Job::Trash(items) => {
@@ -227,6 +264,38 @@ fn run_job(job: Job, p: &Progress) -> Outcome {
                 }
             }
         }
+        Job::PutBack(items) => {
+            for item in items {
+                match back_from_trash(&item) {
+                    Ok(to) => {
+                        out.created.push(to.clone());
+                        steps.push(Step::Created(to));
+                    }
+                    Err(e) => out.errors.push(e),
+                }
+            }
+        }
+        Job::EmptyTrash => match trash::os_limited::list() {
+            Ok(all) => {
+                for item in all {
+                    if p.cancelled() {
+                        out.cancelled = true;
+                        break;
+                    }
+                    let name = item.name.to_string_lossy().into_owned();
+                    if let Err(e) = trash::os_limited::purge_all([item]) {
+                        out.errors.push(format!("\u{201c}{name}\u{201d} couldn't be deleted: {e}"));
+                    }
+                }
+                let left = trash_dir().and_then(|t| fs::read_dir(t).ok()).map_or(0, Iterator::count);
+                if left > 0 && out.errors.is_empty() && !out.cancelled {
+                    // They may have been put there by mistake, so that's for the user to decide.
+                    let s = if left == 1 { "1 item was" } else { &format!("{left} items were") };
+                    out.errors.push(format!("{s} left in the Trash, with no note of where it came from."));
+                }
+            }
+            Err(e) => out.errors.push(format!("The Trash couldn't be read: {e}")),
+        },
         Job::Rename { from, name } => {
             let to = from.with_file_name(&name);
             match check_name(&name).and_then(|()| rename_new(&from, &to).map_err(|e| explain(&to, &e))) {
@@ -338,8 +407,38 @@ fn to_trash(path: &Path) -> Result<PathBuf, String> {
     if !exists(&full) {
         return Err(explain(path, &io::ErrorKind::NotFound.into()));
     }
+    if in_trash(path) || in_trash(&full) {
+        return Err(format!("\u{201c}{}\u{201d} is already in the Trash.", name_of(path)));
+    }
     trash::delete(&full).map_err(|e| format!("{} couldn't be moved to the Trash: {e}", name_of(path)))?;
     Ok(full)
+}
+
+/// The folder the user's Trash keeps things in.
+pub fn trash_dir() -> Option<PathBuf> {
+    Some(dirs::data_dir()?.join("Trash/files"))
+}
+
+pub fn in_trash(p: &Path) -> bool {
+    trash_dir().is_some_and(|t| p.starts_with(t))
+}
+
+/// Returns where it went.
+fn back_from_trash(path: &Path) -> Result<PathBuf, String> {
+    let name = name_of(path);
+    let info = path.parent().and_then(Path::parent).map(|t| t.join("info"));
+    let mut file = path.file_name().unwrap_or_default().to_owned();
+    file.push(".trashinfo");
+    let id = info.map(|i| i.join(file)).ok_or("That isn't in the Trash.")?;
+    let all = trash::os_limited::list().map_err(|e| format!("The Trash couldn't be read: {e}"))?;
+    let item = all.into_iter().find(|t| Path::new(&t.id) == id);
+    let item = item.ok_or_else(|| format!("\u{201c}{name}\u{201d} has no note of where it came from. Copy or move it out instead."))?;
+    let to = item.original_path();
+    trash::os_limited::restore_all([item]).map_err(|e| match e {
+        trash::Error::RestoreCollision { .. } => format!("\u{201c}{name}\u{201d} can't be put back because something with that name is there now."),
+        e => format!("\u{201c}{name}\u{201d} couldn't be put back: {e}"),
+    })?;
+    Ok(to)
 }
 
 /// The newest Trash entry for each place. Older ones with the same name may still be in there.

@@ -10,10 +10,10 @@ File manager for Linux. Rust, egui.
 ## Conventions
 
 - Branches: work on `development`; `main` only gets tested releases.
-- Every change to files goes through `ops.rs`. Never overwrite, never delete permanently, and give each new operation an undo step and a test.
+- Every change to files goes through `ops.rs`. Never overwrite, never delete permanently (only "Empty the Trash" does, after asking), and give each new operation an undo step and a test.
 - Never touch a drive on the UI thread. A sleeping or disconnected share would freeze the window.
 - A new command goes in the table in `keys.rs`. The command box and Settings pick it up from there.
-- Follow the system theme and accent colour. Controls must not move when work starts or ends.
+- Follow the system theme and accent colour. On Plasma, that means its colours, icons and font: don't add themes of our own. Controls must not move when work starts or ends.
 
 ## Traps
 
@@ -22,6 +22,8 @@ File manager for Linux. Rust, egui.
 - egui reports Ctrl, Shift, Alt and Super as key presses of their own. `Shortcut::is_modifier` filters them.
 - Autosave runs at the end of `ui()`. Earlier, a change made in a dialog's last frame would be lost.
 - Don't update `winit` or `smithay-clipboard` without reading `vendor/README.md`.
+- `computer:` stands for the page with all drives. It's a relative path, so check `is_relative()` before using a tab's folder as a real one.
+- Nothing may be copied or made inside the Trash: without its note it can never be put back. `ops.rs` refuses it.
 - An idle window draws nothing. Anything on a timer has to ask for a repaint.
 - `selection()` only returns visible rows. Keep it that way, or Delete could act on rows hidden by the filter.
 - Under software rendering, scripted mouse drags need a redraw between press and move.

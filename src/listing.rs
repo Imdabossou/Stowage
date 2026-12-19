@@ -23,7 +23,12 @@ pub struct Entry {
     pub exec: bool,
     pub size: u64,
     pub modified: i64,
+    /// How many folders and files are right inside, once counted.
+    pub inside: Option<(u32, u32)>,
 }
+
+/// Stands for the page with all drives. Not a real folder, so it's never an absolute path.
+pub const DRIVES: &str = "computer:";
 
 impl Entry {
     /// Reads the details of `dir/rel`, following a link to find out what it points at.
@@ -87,6 +92,10 @@ pub fn load(dir: PathBuf, open: Vec<PathBuf>, wake: impl FnOnce() + Send + 'stat
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         // Taken first, so a change during the read is noticed as one.
+        if dir.is_relative() {
+            let _ = tx.send(Loaded { dir, stamps: HashMap::new(), result: Ok(vec![]) });
+            return wake();
+        }
         let mut stamps = HashMap::from([(dir.clone(), stamp(&dir))]);
         let read =
             |rel: &Path| fs::read_dir(dir.join(rel)).map(|d| d.flatten().map(|e| Entry::read(&dir, rel.join(e.file_name()))).collect::<Vec<_>>());
@@ -114,12 +123,14 @@ fn stamp(dir: &Path) -> Option<SystemTime> {
     fs::metadata(dir).and_then(|m| m.modified()).ok()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Column {
     Name,
     Size,
     Modified,
     Type,
+    Folders,
+    Files,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -144,9 +155,22 @@ pub fn sort(entries: &mut [Entry], s: Sort) {
             Column::Size => a.size.cmp(&b.size),
             Column::Modified => a.modified.cmp(&b.modified),
             Column::Type => ending(&a.text).cmp(&ending(&b.text)),
+            Column::Folders => a.inside.map(|n| n.0).cmp(&b.inside.map(|n| n.0)),
+            Column::Files => a.inside.map(|n| n.1).cmp(&b.inside.map(|n| n.1)),
         };
         b.is_dir.cmp(&a.is_dir).then(if s.down { o.reverse() } else { o }).then_with(name)
     });
+}
+
+/// How many folders and files are right inside `dir`.
+pub fn count_inside(dir: &Path, hidden: bool) -> Option<(u32, u32)> {
+    let mut n = (0, 0);
+    for e in fs::read_dir(dir).ok()?.flatten().filter(|e| hidden || !e.file_name().as_encoded_bytes().starts_with(b".")) {
+        let kind = e.file_type().ok();
+        let folder = kind.is_some_and(|t| t.is_dir() || t.is_symlink() && e.path().is_dir());
+        if folder { n.0 += 1 } else { n.1 += 1 }
+    }
+    Some(n)
 }
 
 /// The part after the last dot, in lower case. Empty without one.
@@ -267,26 +291,39 @@ pub fn natural(a: &str, b: &str) -> Ordering {
 pub struct Place {
     pub name: String,
     pub path: PathBuf,
+    /// Names to look for in the icon theme, the best one first.
+    pub icon: &'static str,
 }
 
 pub fn places() -> Vec<Place> {
     let Some(home) = dirs::home_dir() else { return vec![] };
-    let mut v = vec![Place { name: "Home".into(), path: home.clone() }];
-    for d in [dirs::desktop_dir(), dirs::document_dir(), dirs::download_dir(), dirs::audio_dir(), dirs::picture_dir(), dirs::video_dir()]
-        .into_iter()
-        .flatten()
-    {
+    let mut v = vec![
+        Place { name: "This computer".into(), path: DRIVES.into(), icon: "computer" },
+        Place { name: "Home".into(), path: home.clone(), icon: "user-home folder-home folder" },
+    ];
+    for (d, icon) in [
+        (dirs::desktop_dir(), "user-desktop folder-desktop folder"),
+        (dirs::document_dir(), "folder-documents folder"),
+        (dirs::download_dir(), "folder-download folder-downloads folder"),
+        (dirs::audio_dir(), "folder-music folder-sound folder"),
+        (dirs::picture_dir(), "folder-pictures folder-images folder"),
+        (dirs::video_dir(), "folder-videos folder-video folder"),
+    ] {
+        let Some(d) = d else { continue };
         // An unset folder points back at home.
         if d != home && d.is_dir() {
-            v.push(Place { name: display(Path::new(d.file_name().unwrap_or_default())), path: d });
+            v.push(Place { name: display(Path::new(d.file_name().unwrap_or_default())), path: d, icon });
         }
+    }
+    if let Some(t) = crate::ops::trash_dir().filter(|t| t.is_dir()) {
+        v.push(Place { name: "Trash".into(), path: t, icon: "user-trash" });
     }
     v
 }
 
 /// Drives and network shares from the kernel's mount table. Doesn't touch the drives themselves.
 fn parse_mounts(table: &str) -> Vec<Place> {
-    let mut v = vec![Place { name: "This computer".into(), path: "/".into() }];
+    let mut v = vec![Place { name: "System".into(), path: "/".into(), icon: "drive-harddisk" }];
     for line in table.lines() {
         let Some((left, right)) = line.split_once(" - ") else { continue };
         let (Some(point), Some(fstype)) = (left.split(' ').nth(4), right.split(' ').next()) else { continue };
@@ -294,7 +331,8 @@ fn parse_mounts(table: &str) -> Vec<Place> {
         let network = matches!(fstype, "nfs" | "nfs4" | "cifs" | "smb3" | "fuse.sshfs" | "fuse.rclone");
         let drive = ["/mnt", "/media", "/run/media"].iter().any(|p| path.starts_with(p)) && !matches!(fstype, "tmpfs" | "autofs" | "ramfs");
         if (network || drive) && !v.iter().any(|p| p.path == path) {
-            v.push(Place { name: display(Path::new(path.file_name().unwrap_or_default())), path });
+            let icon = if network { "folder-remote network-server folder" } else { "drive-harddisk" };
+            v.push(Place { name: display(Path::new(path.file_name().unwrap_or_default())), path, icon });
         }
     }
     v
@@ -322,16 +360,72 @@ pub struct Watch {
     pub drives: Vec<Place>,
     /// Every partition with files on it, in use or not.
     pub disks: Vec<crate::drives::Drive>,
+    pub space: HashMap<PathBuf, Space>,
 }
 
-pub fn watch(wake: impl Fn() + Send + 'static) -> Arc<Mutex<Watch>> {
+/// How full a drive is.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Space {
+    pub free: u64,
+    pub total: u64,
+    /// Like `ext4`.
+    pub format: String,
+}
+
+impl Space {
+    /// From 0 to 1.
+    pub fn used(&self) -> f32 {
+        if self.total == 0 { 0.0 } else { (1.0 - self.free as f64 / self.total as f64).clamp(0.0, 1.0) as f32 }
+    }
+}
+
+/// Asks every drive how full it is. A share that's gone can keep this waiting for minutes.
+fn measure_drives(drives: &[Place]) -> HashMap<PathBuf, Space> {
+    let table = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let format = |p: &Path| {
+        let line = table.lines().rev().find(|l| l.split(' ').nth(4).is_some_and(|m| Path::new(&unescape(m)) == p))?;
+        Some(line.split_once(" - ")?.1.split(' ').next()?.to_string())
+    };
+    let ask = |p: &Path| {
+        let s = rustix::fs::statvfs(p).ok()?;
+        Some(Space { free: s.f_bavail * s.f_frsize, total: s.f_blocks * s.f_frsize, format: format(p).unwrap_or_default() })
+    };
+    drives.iter().filter_map(|d| Some((d.path.clone(), ask(&d.path)?))).collect()
+}
+
+pub fn watch(wake: impl Fn() + Send + Sync + 'static) -> Arc<Mutex<Watch>> {
     let shared = Arc::new(Mutex::new(Watch::default()));
     let weak = Arc::downgrade(&shared);
+    let wake = Arc::new(wake);
+    let (weak2, wake2) = (weak.clone(), wake.clone());
+    // On its own, so a share that doesn't answer only holds up the bars.
     std::thread::spawn(move || {
-        let places = places();
+        let (mut last, mut waited) = (vec![], 0);
+        while let Some(shared) = weak2.upgrade() {
+            let drives = shared.lock().unwrap().drives.clone();
+            if drives != last || waited >= 10 {
+                waited = 0;
+                let space = measure_drives(&drives);
+                last = drives;
+                let mut w = shared.lock().unwrap();
+                let changed = w.space != space;
+                w.space = space;
+                drop(w);
+                if changed {
+                    wake2();
+                }
+            }
+            waited += 1;
+            drop(shared);
+            // At the start, the list of drives is only moments away.
+            std::thread::sleep(Duration::from_millis(if last.is_empty() { 20 } else { 1000 }));
+        }
+    });
+    std::thread::spawn(move || {
         let mut table = String::new();
         let mut disks = vec![];
         while let Some(shared) = weak.upgrade() {
+            let places = places();
             let dirs = shared.lock().unwrap().dirs.clone();
             // Without holding the lock: this is the part that can hang on a dead share.
             let stamps: HashMap<_, _> = dirs.into_iter().map(|d| (d.clone(), stamp(&d))).collect();
@@ -348,7 +442,7 @@ pub fn watch(wake: impl Fn() + Send + 'static) -> Arc<Mutex<Watch>> {
             w.stamps = stamps;
             w.drives = drives;
             w.disks.clone_from(&disks);
-            w.places.clone_from(&places);
+            w.places = places;
             drop(w);
             if changed {
                 wake();

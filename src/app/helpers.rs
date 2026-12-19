@@ -22,7 +22,12 @@ pub(super) fn set_theme(ctx: &egui::Context, name: &str) {
     ctx.set_theme(match name {
         "light" => egui::ThemePreference::Light,
         "dark" => egui::ThemePreference::Dark,
-        _ => egui::ThemePreference::System,
+        // Plasma's colour scheme decides, whatever the rest of the system says.
+        _ => match plasma::get() {
+            Some(s) if s.dark => egui::ThemePreference::Dark,
+            Some(_) => egui::ThemePreference::Light,
+            None => egui::ThemePreference::System,
+        },
     });
 }
 

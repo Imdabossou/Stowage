@@ -4,17 +4,23 @@ mod bulk;
 mod dialogs;
 mod drops;
 mod files;
+mod frame;
+mod glyphs;
 mod helpers;
 mod inside;
 mod inspector;
+mod overview;
 mod settings;
 mod sidebar;
 mod tabs;
 
 use self::bulk::Bulk;
+use self::frame::STRIP;
+use self::glyphs::*;
 use self::helpers::*;
 use self::inside::Inside;
 use self::settings::Page;
+use self::sidebar::side_id;
 use crate::archive;
 use crate::clipboard;
 use crate::config::{self, Config, Group, Mode, Rule, SavedPanes};
@@ -22,10 +28,12 @@ use crate::desktop::{self, Programs};
 use crate::dnd::{self, Dnd};
 use crate::drives;
 use crate::grid::Way;
+use crate::icons::Icons;
 use crate::keys::{self, Action, Shortcut};
 use crate::layout::{Node, Zone};
 use crate::listing::{self, Column, Entry, Place, Watch, fmt_size, fmt_time};
-use crate::ops::{Clash, Job, Outcome, Record, Worker};
+use crate::ops::{Clash, Job, Outcome, Record, Worker, in_trash};
+use crate::plasma;
 use crate::preview::Preview;
 use crate::search::score;
 use crate::tab::Tab;
@@ -43,15 +51,20 @@ use std::time::{Duration, Instant};
 
 /// Room right of the last column, so the scroll bar doesn't cover it.
 const EDGE: f32 = 12.0;
+/// The columns there can be beside the name.
+const BESIDE: [(Column, &str); 5] =
+    [(Column::Type, "Type"), (Column::Modified, "Changed"), (Column::Folders, "Folders"), (Column::Files, "Files"), (Column::Size, "Size")];
 
-pub fn run(folders: Vec<PathBuf>, theme: Option<String>, size: [f32; 2]) -> eframe::Result {
+pub fn run(folders: Vec<PathBuf>, select: bool, theme: Option<String>, size: [f32; 2]) -> eframe::Result {
     let mut viewport =
         egui::ViewportBuilder::default().with_title("Stowage").with_app_id("stowage").with_inner_size(size).with_min_inner_size([640.0, 400.0]);
+    // Known before the window opens, so the desktop's title bar doesn't flash up.
+    viewport = viewport.with_decorations(config::load().config.style.title_bar);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/stowage.png")) {
         viewport = viewport.with_icon(Arc::new(icon));
     }
     let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
-    eframe::run_native("Stowage", options, Box::new(move |cc| Ok(Box::new(App::new(cc, folders, theme)))))
+    eframe::run_native("Stowage", options, Box::new(move |cc| Ok(Box::new(App::new(cc, folders, select, theme)))))
 }
 
 struct Pane {
@@ -131,6 +144,7 @@ enum Dialog {
         loading: Option<mpsc::Receiver<listing::Loaded>>,
     },
     Bulk(Box<Bulk>),
+    EmptyTrash,
     Settings {
         page: Page,
         /// The command a shortcut is being set for, what's been pressed, and when the last press was.
@@ -154,6 +168,13 @@ enum Todo {
     Run(Action),
     Open(PathBuf, bool),
     OpenTab(PathBuf),
+    /// Open the folder this is in, and select it there.
+    Show(PathBuf),
+    StepBack(usize),
+    OpenDrive(usize),
+    Sort(Column),
+    Column(Column, bool),
+    Widen(Column, f32),
     CloseTab(u64, usize),
     Layout(String),
     Copy(bool),
@@ -168,7 +189,9 @@ enum Msg {
     Problem(String),
     Note(String),
     Pasted(PathBuf, Option<(Vec<PathBuf>, bool)>),
-    Programs(Programs),
+    Programs(Box<Programs>),
+    /// Folders open with Stowage now, instead of with this.
+    Default(Option<String>),
     Go(PathBuf),
     /// Leave this folder, because its drive is going away.
     Leave(PathBuf),
@@ -198,12 +221,23 @@ pub struct App {
     dialog: Option<Dialog>,
     waiting: VecDeque<Dialog>,
     clip: Clipboard,
+    /// News that hasn't been shown yet, and whether it's a problem.
     message: (String, bool),
+    notice: Option<(String, bool, Instant)>,
     inbox: (mpsc::Sender<Msg>, mpsc::Receiver<Msg>),
     programs: Programs,
     programs_read: Option<Instant>,
     dnd: Option<Dnd>,
     thumbs: Thumbs,
+    icons: Icons,
+    places: Vec<Place>,
+    side_query: String,
+    /// Where the window's own buttons are, and whether it has the desktop's title bar instead.
+    controls: Rect,
+    bar: bool,
+    /// The colours chosen on the command line, and the version of Plasma's that's in use.
+    theme_flag: Option<String>,
+    plasma: u32,
     preview: Option<Preview>,
     /// What to preview next, and since when it's been selected.
     preview_next: Option<(PathBuf, i64, Instant)>,
@@ -218,7 +252,7 @@ pub struct App {
     ctx: egui::Context,
     todo: Vec<Todo>,
     drop_rows: Vec<Target>,
-    styled: Option<(config::Style, Option<Color32>)>,
+    styled: theme::Styled,
     /// The first presses of a longer shortcut.
     begun: keys::Presses,
     /// The last Ctrl+V was already dealt with.
@@ -234,13 +268,13 @@ pub struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, folders: Vec<PathBuf>, theme_flag: Option<String>) -> App {
+    fn new(cc: &eframe::CreationContext<'_>, folders: Vec<PathBuf>, select: bool, theme_flag: Option<String>) -> App {
         let ctx = &cc.egui_ctx;
         crate::system_accent::start(ctx);
+        plasma::start(ctx);
         // Ctrl and plus change the size of the icons instead.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let config::Read { mut config, problem, may_save } = config::load();
-        set_theme(ctx, theme_flag.as_deref().unwrap_or(&config.theme));
         let wake = |ctx: &egui::Context| {
             let ctx = ctx.clone();
             move || ctx.request_repaint()
@@ -268,6 +302,14 @@ impl App {
             dnd: Dnd::new(cc, wake(ctx)),
             over: None,
             thumbs: Thumbs::start(ctx),
+            icons: Icons::start(ctx),
+            places: vec![],
+            side_query: String::new(),
+            controls: Rect::NOTHING,
+            bar: config.style.title_bar,
+            theme_flag: None,
+            plasma: u32::MAX,
+            notice: None,
             preview: None,
             preview_next: None,
             band: None,
@@ -293,9 +335,30 @@ impl App {
         if let Some(tree) = session {
             app.restore(tree, std::mem::take(&mut config.panes));
         } else {
-            let dirs = if folders.is_empty() { vec![home] } else { folders };
-            let tabs = dirs.into_iter().map(|d| Tab::new(app.id(), d, ctx)).collect();
+            let mut tabs: Vec<Tab> = vec![];
+            // On its own, and not for long: a share that doesn't answer mustn't keep the window from opening.
+            let (tx, rx) = mpsc::channel();
+            let ask = folders.clone();
+            std::thread::spawn(move || ask.into_iter().filter(|d| d.is_file()).try_for_each(|d| tx.send(d)));
+            let until = Instant::now() + Duration::from_millis(400);
+            let files: Vec<PathBuf> = std::iter::from_fn(|| rx.recv_timeout(until.saturating_duration_since(Instant::now())).ok()).collect();
+            for d in if folders.is_empty() { vec![home] } else { folders } {
+                let Some((dir, name)) = d.parent().zip(d.file_name()).filter(|_| select || files.contains(&d)) else {
+                    tabs.push(Tab::new(app.id(), d, ctx));
+                    continue;
+                };
+                // Several files in one folder share a tab.
+                let i = tabs.iter().position(|t| t.dir == dir).unwrap_or_else(|| {
+                    tabs.push(Tab::new(app.id(), dir.into(), ctx));
+                    tabs.len() - 1
+                });
+                tabs[i].want.push(name.into());
+            }
             app.panes.insert(0, Pane { tabs, active: 0 });
+        }
+        app.theme_flag = theme_flag;
+        for t in app.panes.values_mut().flat_map(|p| &mut p.tabs) {
+            t.locked = app.session.is_none() && config.locked.contains(&t.dir);
         }
         app.config = config;
         app.read_programs();
@@ -339,6 +402,7 @@ impl App {
         let mut dirs = vec![];
         {
             let w = self.watch.lock().unwrap();
+            self.places.clone_from(&w.places);
             for p in self.panes.values_mut() {
                 for t in &mut p.tabs {
                     t.set_look(self.config.look_of(&t.dir), hidden);
@@ -347,6 +411,7 @@ impl App {
                 let t = p.tab();
                 t.measure = self.config.folder_sizes;
                 t.measure(hidden);
+                t.count(hidden);
                 let shown: Vec<PathBuf> = std::iter::once(t.dir.clone()).chain(t.open.iter().map(|o| t.dir.join(o))).collect();
                 let news = |d: &PathBuf| w.stamps.get(d).is_some_and(|s| t.stamps.get(d) != Some(s) && t.answered.get(d) != Some(s));
                 let changed = !t.busy() && !t.searching() && shown.iter().any(news);
@@ -370,6 +435,13 @@ impl App {
         if self.dialog.is_none() {
             self.dialog = self.waiting.pop_front();
         }
+        self.icons.poll();
+        if self.plasma != plasma::version() {
+            self.plasma = plasma::version();
+            set_theme(ctx, self.theme_flag.as_deref().unwrap_or(&self.config.theme));
+            self.fonts_asked |= self.foreign();
+            self.load_fonts(ctx);
+        }
         self.find_fonts(ctx);
     }
 
@@ -388,7 +460,11 @@ impl App {
         match m {
             Msg::Problem(text) => self.message = (text, true),
             Msg::Note(text) => self.say(text),
-            Msg::Programs(p) => self.programs = p,
+            Msg::Programs(p) => self.programs = *p,
+            Msg::Default(before) => {
+                self.config.before = before.or(self.config.before.take());
+                self.say("Folders now open with Stowage.");
+            }
             Msg::Go(dir) => self.go(dir),
             Msg::Leave(dir) => {
                 for t in self.panes.values_mut().flat_map(|p| &mut p.tabs).filter(|t| t.dir.starts_with(&dir)) {
@@ -413,12 +489,16 @@ impl App {
     fn read_programs(&mut self) {
         if self.programs_read.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
             self.programs_read = Some(Instant::now());
-            self.background(|| Some(Msg::Programs(Programs::load())));
+            self.background(|| Some(Msg::Programs(Box::new(Programs::load()))));
         }
     }
 
     /// The settings and open tabs as they'd be saved now.
     fn snapshot(&mut self) -> Option<String> {
+        if self.session.is_none() {
+            self.config.locked = self.panes.values().flat_map(|p| &p.tabs).filter(|t| t.locked).map(|t| t.dir.clone()).collect();
+            self.config.locked.retain(|p| p.to_str().is_some());
+        }
         (self.config.layout, self.config.panes) = self.session.clone().unwrap_or_else(|| {
             let (tree, panes) = self.arrangement();
             (Some(tree), panes)
@@ -430,6 +510,7 @@ impl App {
             self.config.recent.retain(|p| p.to_str().is_some());
             self.config.pins.retain(|p| p.to_str().is_some());
             self.config.closed.retain(|p| p.to_str().is_some());
+            self.config.lately.retain(|p| p.0.to_str().is_some());
             self.config.layouts.retain(|_, (_, panes)| panes.values().all(|(d, _)| d.iter().all(|p| p.to_str().is_some())));
             self.config.rules.retain(|p, _| p.to_str().is_some());
             serde_json::to_string_pretty(&self.config).ok()
@@ -498,47 +579,80 @@ impl App {
             ctx.set_fonts(f);
             self.fonts = None;
         }
-        if !self.fonts_asked && self.panes.values().any(|p| p.tabs[p.active].foreign) {
+        if !self.fonts_asked && self.foreign() {
             self.fonts_asked = true;
-            let (tx, rx) = mpsc::channel();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                let mut fonts = egui::FontDefinitions::default();
-                for lang in ["ja", "ko", "zh-cn", "ar", "he", "hi", "th"] {
-                    let Ok(o) = std::process::Command::new("fc-match").args(["-f", "%{file}|%{index}|%{lang}", &format!(":lang={lang}")]).output()
-                    else {
-                        return;
-                    };
-                    let o = String::from_utf8_lossy(&o.stdout).into_owned();
-                    let mut p = o.splitn(3, '|');
-                    let (Some(file), Some(index), Some(langs)) = (p.next(), p.next(), p.next()) else { continue };
-                    // fc-match always answers with something, even if it can't write the language.
-                    let key = format!("{file}#{index}");
-                    if !langs.split('|').any(|l| l == lang) || fonts.font_data.contains_key(&key) {
-                        continue;
-                    }
-                    let Ok(data) = std::fs::read(file) else { continue };
-                    let mut data = egui::FontData::from_owned(data);
-                    data.index = index.parse::<u32>().unwrap_or(0) & 0xffff;
-                    fonts.font_data.insert(key.clone(), Arc::new(data));
-                    for family in fonts.families.values_mut() {
-                        family.push(key.clone());
-                    }
-                }
-                let _ = tx.send(fonts);
-                ctx.request_repaint();
-            });
-            self.fonts = Some(rx);
+            self.load_fonts(ctx);
         }
+    }
+
+    fn foreign(&self) -> bool {
+        self.panes.values().any(|p| p.tabs[p.active].foreign)
+    }
+
+    /// Puts together the desktop's font, our own, and the ones for other scripts if they're needed.
+    fn load_fonts(&mut self, ctx: &egui::Context) {
+        let (name, more) = (plasma::get().map(|s| s.font.clone()), self.fonts_asked);
+        if name.is_none() && !more {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut fonts = egui::FontDefinitions::default();
+            let own = name.and_then(|n| plasma::font_file(&n)).and_then(|(f, i)| Some((std::fs::read(f).ok()?, i)));
+            if let Some((data, index)) = own {
+                let mut data = egui::FontData::from_owned(data);
+                data.index = index;
+                fonts.font_data.insert("desktop".into(), Arc::new(data));
+                fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "desktop".into());
+            }
+            for lang in ["ja", "ko", "zh-cn", "ar", "he", "hi", "th"].into_iter().filter(|_| more) {
+                let ask = std::process::Command::new("fc-match").args(["-f", "%{file}|%{index}|%{lang}", &format!(":lang={lang}")]).output();
+                let Ok(o) = ask else { break };
+                let o = String::from_utf8_lossy(&o.stdout).into_owned();
+                let mut p = o.splitn(3, '|');
+                let (Some(file), Some(index), Some(langs)) = (p.next(), p.next(), p.next()) else { continue };
+                // fc-match always answers with something, even if it can't write the language.
+                let key = format!("{file}#{index}");
+                if !langs.split('|').any(|l| l == lang) || fonts.font_data.contains_key(&key) {
+                    continue;
+                }
+                let Ok(data) = std::fs::read(file) else { continue };
+                let mut data = egui::FontData::from_owned(data);
+                data.index = index.parse::<u32>().unwrap_or(0) & 0xffff;
+                fonts.font_data.insert(key.clone(), Arc::new(data));
+                for family in fonts.families.values_mut() {
+                    family.push(key.clone());
+                }
+            }
+            let _ = tx.send(fonts);
+            ctx.request_repaint();
+        });
+        self.fonts = Some(rx);
     }
 
     // ---- Commands -----------------------------------------------------------------------
 
+    /// Remembers what was opened. What's in the list already stays where it is, so it doesn't jump around.
+    fn lately(&mut self, path: &Path, dir: bool) {
+        // Nor does anything move when you click a place, because those are never added.
+        let place = self.config.pins.iter().chain(self.places.iter().map(|p| &p.path)).any(|p| p == path) || path == Path::new("/");
+        if !place && !self.config.forget && !self.config.lately.iter().any(|l| l.0 == path) {
+            self.config.lately.insert(0, (path.into(), dir));
+            self.config.lately.truncate(8);
+        }
+    }
+
     fn go(&mut self, dir: PathBuf) {
+        self.lately(&dir, true);
         if !self.config.forget {
             self.config.recent.retain(|r| *r != dir);
             self.config.recent.insert(0, dir.clone());
             self.config.recent.truncate(60);
+        }
+        if self.tab().locked && self.tab().dir != dir {
+            let ctx = self.ctx.clone();
+            return self.new_tab(dir, &ctx);
         }
         self.tab().go(dir);
     }
@@ -547,6 +661,7 @@ impl App {
         if is_dir {
             return self.go(path);
         }
+        self.lately(&path, false);
         self.say(format!("Opening {}", listing::display(Path::new(path.file_name().unwrap_or_default()))));
         self.background(move || opener::open(&path).err().map(|e| Msg::Problem(format!("{} couldn't be opened: {e}", path.display()))));
     }
@@ -576,6 +691,7 @@ impl App {
         match a {
             Action::Palette | Action::GoTo => {
                 let path = a == Action::GoTo;
+                let dir = if dir.is_relative() { home() } else { dir };
                 let mut query = if path { dir.to_string_lossy().into_owned() } else { String::new() };
                 if path && !query.ends_with('/') {
                     query.push('/');
@@ -615,11 +731,38 @@ impl App {
                 name.push(".zip");
                 self.worker.submit(Job::Compress { items, dest: dir, name });
             }
+            Action::Filter | Action::Search if dir.is_relative() => self.say("Open a drive or folder first."),
             Action::Filter => self.focus_box(ctx, false),
             Action::Search => self.focus_box(ctx, true),
+            Action::Back | Action::Forward if self.tab().locked => self.say("This tab is locked. Unlock it to leave this folder."),
             Action::Back => self.tab().step(true),
             Action::Forward => self.tab().step(false),
+            Action::Up if self.tab().locked => {
+                if !self.tab().drives() {
+                    self.go(dir.parent().unwrap_or(Path::new(listing::DRIVES)).into());
+                }
+            }
             Action::Up => self.tab().up(),
+            Action::Computer => self.go(listing::DRIVES.into()),
+            Action::Places => self.config.no_places = !self.config.no_places,
+            Action::LockTab => {
+                let t = self.tab();
+                t.locked = !t.locked;
+            }
+            Action::NewFolder | Action::NewFile | Action::Terminal | Action::Pin | Action::CopyPath | Action::CopyQuoted if dir.is_relative() => {
+                self.say("Open a drive or folder first.");
+            }
+            Action::PutBack => {
+                let files = self.tab().selection();
+                let top = crate::ops::trash_dir();
+                if files.is_empty() || files.iter().any(|f| f.parent() != top.as_deref()) {
+                    return self.say("Open the Trash and select what to put back.");
+                }
+                self.worker.submit(Job::PutBack(files));
+            }
+            Action::EmptyTrash => self.ask(Dialog::EmptyTrash),
+            Action::Rename if in_trash(&dir) => self.say("Put it back from the Trash before renaming it."),
+            Action::Trash if in_trash(&dir) => self.say("This is already in the Trash. Emptying the Trash deletes it for good."),
             Action::Home => self.go(home()),
             Action::Refresh => {
                 self.tab().sizes.clear();
@@ -702,7 +845,12 @@ impl App {
             Action::Hidden => {
                 self.config.hidden = !hidden;
                 for t in self.panes.values_mut().flat_map(|p| &mut p.tabs) {
-                    if t.searching() { t.reload(!hidden) } else { t.resort(!hidden) }
+                    if t.searching() {
+                        t.reload(!hidden)
+                    } else {
+                        t.resort(!hidden)
+                    }
+                    t.recount();
                 }
             }
             Action::ViewList => self.config.change_look(&dir, |l| l.mode = Mode::List),
@@ -801,6 +949,12 @@ impl App {
         let query_box = query_id(self.tab().id);
         let focused = ctx.memory(|m| m.focused());
         let in_box = focused == Some(query_box);
+        if focused == Some(side_id()) {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.side_query.clear();
+            }
+            return self.begun.clear();
+        }
         if focused.is_some() && !in_box {
             // Only the filter box keeps the keyboard. Buttons give it straight back to the list.
             ctx.memory_mut(|m| m.surrender_focus(focused.unwrap()));
@@ -835,6 +989,7 @@ impl App {
                 }
                 false
             }
+            Event::Text(_) if self.tab().drives() => false,
             Event::Text(t) if !in_box && !t.trim().is_empty() => {
                 type_into_box = true;
                 true
@@ -842,6 +997,19 @@ impl App {
             // Holding Enter would open the same file over and over.
             Event::Key { key: Key::Enter, repeat: true, .. } => false,
             Event::Key { key, pressed: true, modifiers: m, .. } if !m.alt => {
+                if self.tab().drives() {
+                    let t = self.tab();
+                    match key {
+                        Key::ArrowDown => t.drive += 1,
+                        Key::ArrowUp => t.drive = t.drive.saturating_sub(1),
+                        Key::Enter => {
+                            let i = t.drive;
+                            self.open_drive(i);
+                        }
+                        _ => return true,
+                    }
+                    return false;
+                }
                 let t = self.tab();
                 match key {
                     Key::ArrowDown => t.press(Way::Down, m.shift),
@@ -862,7 +1030,7 @@ impl App {
                         ctx.memory_mut(|m| m.surrender_focus(query_box));
                         self.open_cursor();
                     }
-                    Key::Backspace if !in_box => t.up(),
+                    Key::Backspace if !in_box => later.push(Todo::Run(Action::Up)),
                     Key::Space if !in_box => {
                         if let Some(c) = t.cursor {
                             t.click(c, true, false);
@@ -901,6 +1069,25 @@ impl App {
                 Todo::Run(a) => self.run(a, ctx),
                 Todo::Open(p, d) => self.open(p, d),
                 Todo::OpenTab(p) => self.new_tab(p, ctx),
+                Todo::Show(p) => {
+                    if let Some(d) = p.parent() {
+                        self.go(d.into());
+                        let hidden = self.config.hidden;
+                        let t = self.tab();
+                        if t.searching() || !t.query.is_empty() {
+                            t.query.clear();
+                            t.deep = false;
+                            t.query_changed(hidden);
+                        }
+                        t.want = p.file_name().map(PathBuf::from).into_iter().collect();
+                        if !t.busy() {
+                            t.reload(hidden);
+                        }
+                    }
+                }
+                Todo::StepBack(n) => (0..n).for_each(|_| self.tab().step(true)),
+                Todo::OpenDrive(i) => self.open_drive(i),
+                Todo::Sort(_) | Todo::Column(..) | Todo::Widen(..) => {}
                 Todo::CloseTab(p, i) => self.close_tab(p, i),
                 Todo::Layout(name) => self.open_layout(&name),
                 Todo::Copy(cut) => self.copy(cut, ctx),
@@ -945,21 +1132,20 @@ impl eframe::App for App {
         self.drop_rows.clear();
         self.thumbs.begin(&ctx);
         let pal = palette(ui);
+        self.plan_frame(&ctx);
         let bare = egui::Frame::new().fill(pal.bg);
-        egui::Panel::bottom("status").frame(bare.inner_margin(egui::Margin::symmetric(12, 6))).exact_size(38.0).show(ui, |ui| self.status(ui));
-        egui::Panel::left("places")
-            .frame(bare.inner_margin(egui::Margin { left: 12, right: 8, top: 12, bottom: 0 }))
-            .default_size(190.0)
-            .size_range(130.0..=340.0)
-            .show(ui, |ui| self.sidebar(ui));
+        if !self.config.no_places {
+            egui::Panel::left("places").frame(bare).default_size(236.0).size_range(150.0..=420.0).show(ui, |ui| self.sidebar(ui));
+        }
         if self.config.preview {
+            let top = if self.config.style.title_bar { 12 } else { STRIP as i8 + 6 };
             egui::Panel::right("preview")
-                .frame(bare.inner_margin(egui::Margin { left: 8, right: 12, top: 12, bottom: 6 }))
+                .frame(bare.inner_margin(egui::Margin { left: 12, right: 12, top, bottom: 6 }))
                 .default_size(280.0)
                 .size_range(180.0..=900.0)
                 .show(ui, |ui| self.inspector(ui));
         }
-        egui::CentralPanel::default().frame(bare.inner_margin(egui::Margin { left: 6, right: 10, top: 10, bottom: 0 })).show(ui, |ui| {
+        egui::CentralPanel::default().frame(bare).show(ui, |ui| {
             let mut rects = vec![];
             self.tree.place(ui, ui.max_rect(), egui::Id::unique("splits"), &mut rects);
             for &(id, rect) in &rects {
@@ -967,6 +1153,8 @@ impl eframe::App for App {
             }
             self.drops(ui, &rects);
         });
+        self.frame(ui);
+        self.notices(&ctx);
         self.archive_window(&ctx);
         self.dialogs(&ctx);
         self.do_todo(&ctx);

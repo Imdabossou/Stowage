@@ -2,8 +2,8 @@
 
 use crate::keys::Keys;
 use crate::layout::Node;
-use crate::listing::Sort;
-use std::collections::BTreeMap;
+use crate::listing::{Column, Sort};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -66,13 +66,15 @@ pub struct Style {
     pub row: f32,
     pub animations: bool,
     pub tips: bool,
+    /// Leave the title bar to the desktop, instead of putting the tabs there.
+    pub title_bar: bool,
     pub light: Colours,
     pub dark: Colours,
 }
 
 impl Default for Style {
     fn default() -> Self {
-        Style { scale: 1.0, row: 25.0, animations: true, tips: true, light: Colours::default(), dark: Colours::default() }
+        Style { scale: 1.0, row: 25.0, animations: true, tips: true, title_bar: false, light: Colours::default(), dark: Colours::default() }
     }
 }
 
@@ -87,6 +89,13 @@ pub struct Config {
     pub rules: BTreeMap<PathBuf, Rule>,
     /// The panel on the right.
     pub preview: bool,
+    /// The places on the left.
+    pub no_places: bool,
+    /// Headings on the left that are folded up.
+    pub folded: BTreeSet<String>,
+    /// Columns that aren't shown, and how wide the others are.
+    pub no_columns: BTreeSet<Column>,
+    pub widths: BTreeMap<Column, f32>,
     /// Work out how much is in each folder. Off by default: it reads everything below.
     pub folder_sizes: bool,
     pub style: Style,
@@ -101,6 +110,12 @@ pub struct Config {
     pub aliases: BTreeMap<String, String>,
     pub pins: Vec<PathBuf>,
     pub recent: Vec<PathBuf>,
+    /// What's listed on the left: files and folders opened lately, and whether each is a folder.
+    pub lately: Vec<(PathBuf, bool)>,
+    /// Folders whose tabs are locked.
+    pub locked: Vec<PathBuf>,
+    /// What opened folders before Stowage did.
+    pub before: Option<String>,
     /// Closed tabs, the last one closed at the end.
     pub closed: Vec<PathBuf>,
     pub layouts: BTreeMap<String, (Node, SavedPanes)>,

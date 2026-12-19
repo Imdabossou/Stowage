@@ -75,17 +75,37 @@ impl App {
             if !keep {
                 self.config.recent.clear();
                 self.config.closed.clear();
+                self.config.lately.clear();
             }
         }
         ui.add_space(8.0);
-        if ui.button("Open folders with Stowage").on_hover_text("Makes it the default file manager and adds it to the app menu").clicked() {
-            self.background(|| {
-                Some(match desktop::become_default() {
-                    Ok(()) => Msg::Note("Folders now open with Stowage.".into()),
-                    Err(e) => Msg::Problem(format!("The default couldn't be changed: {e}")),
-                })
-            });
-        }
+        ui.strong("Use Stowage everywhere");
+        ui.weak("Folders open with it, and so does \u{201c}show in folder\u{201d} in browsers and other programs.");
+        ui.horizontal(|ui| {
+            if ui.button("Make it the default file manager").clicked() {
+                self.background(|| {
+                    let before = desktop::folder_program();
+                    Some(match desktop::become_default() {
+                        Ok(()) => Msg::Default(before),
+                        Err(e) => Msg::Problem(format!("The default couldn't be changed: {e}")),
+                    })
+                });
+            }
+            let before = self.config.before.clone();
+            if ui
+                .add_enabled(before.is_some(), egui::Button::new("Go back to the old one"))
+                .on_hover_text(before.clone().unwrap_or_default())
+                .clicked()
+                && let Some(b) = before
+            {
+                self.background(move || {
+                    Some(match desktop::give_back(&b) {
+                        Ok(()) => Msg::Note("Folders open with your old file manager again.".into()),
+                        Err(e) => Msg::Problem(format!("The default couldn't be changed: {e}")),
+                    })
+                });
+            }
+        });
     }
 
     fn look_page(&mut self, ui: &mut egui::Ui) {
@@ -117,12 +137,17 @@ impl App {
         row(ui, "Line height", &mut |ui| {
             ui.add(egui::Slider::new(&mut style.row, 18.0..=44.0).step_by(1.0));
         });
+        ui.checkbox(&mut style.title_bar, "Use the desktop's title bar").on_hover_text("Otherwise the tabs take its place");
         ui.checkbox(&mut style.animations, "Animations");
         ui.checkbox(&mut style.tips, "Show tips when the pointer rests on something");
         ui.separator();
         ui.horizontal(|ui| {
             ui.strong("Colours");
-            ui.weak("The accent follows your system unless you choose one here.");
+            ui.weak(if plasma::get().is_some() {
+                "These follow Plasma unless you choose your own here."
+            } else {
+                "The accent follows your system unless you choose one here."
+            });
         });
         colours(ui, "Light", &mut style.light, false);
         colours(ui, "Dark", &mut style.dark, true);

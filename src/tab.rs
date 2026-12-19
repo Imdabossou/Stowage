@@ -38,6 +38,18 @@ impl Drop for Measuring {
     }
 }
 
+/// Folders being counted.
+struct Counting {
+    counts: mpsc::Receiver<(PathBuf, (u32, u32))>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 pub struct Tab {
     pub id: u64,
     pub dir: PathBuf,
@@ -49,11 +61,19 @@ pub struct Tab {
     pub query: String,
     /// Look in subfolders too.
     pub deep: bool,
+    /// Kinds that are filtered out, by ending. Folders are "/".
+    pub skip: HashSet<String>,
+    /// Stays at this folder: whatever is opened from it gets its own tab.
+    pub locked: bool,
     pub selected: HashSet<PathBuf>,
     pub cursor: Option<usize>,
     pub anchor: usize,
     pub error: Option<String>,
     pub scroll: egui::Vec2,
+    /// How far down the list that is, from 0 to 1.
+    pub progress: f32,
+    /// The line the cursor is on, on the page with all drives.
+    pub drive: usize,
     /// Start at the top, whatever the last folder was scrolled to.
     pub to_top: bool,
     pub reveal: bool,
@@ -77,6 +97,11 @@ pub struct Tab {
     /// The biggest size shown, to compare the others with.
     pub largest: u64,
     measuring: Option<Measuring>,
+    /// Whether to count what's in each folder.
+    pub count: bool,
+    counts: HashMap<PathBuf, (u32, u32)>,
+    uncounted: bool,
+    counting: Option<Counting>,
     /// Needs fonts for more than Latin, Greek and Cyrillic.
     pub foreign: bool,
     pub hidden_count: usize,
@@ -100,11 +125,15 @@ impl Tab {
             view: vec![],
             query: String::new(),
             deep: false,
+            skip: HashSet::new(),
+            locked: false,
             selected: HashSet::new(),
             cursor: None,
             anchor: 0,
             error: None,
             scroll: egui::Vec2::ZERO,
+            progress: 0.0,
+            drive: 0,
             to_top: true,
             reveal: false,
             want: vec![],
@@ -120,6 +149,10 @@ impl Tab {
             unmeasured: false,
             largest: 0,
             measuring: None,
+            count: false,
+            counts: HashMap::new(),
+            uncounted: false,
+            counting: None,
             foreign: false,
             hidden_count: 0,
             pick: false,
@@ -133,7 +166,15 @@ impl Tab {
         t
     }
 
+    /// On the page with all drives.
+    pub fn drives(&self) -> bool {
+        self.dir == Path::new(listing::DRIVES)
+    }
+
     pub fn title(&self) -> String {
+        if self.drives() {
+            return "This computer".into();
+        }
         listing::display(Path::new(self.dir.file_name().unwrap_or(self.dir.as_os_str())))
     }
 
@@ -178,16 +219,24 @@ impl Tab {
     }
 
     pub fn up(&mut self) {
+        if self.drives() {
+            return;
+        }
         if let Some(p) = self.dir.parent().map(Path::to_path_buf) {
             let came_from = self.dir.file_name().map(PathBuf::from);
             self.go(p);
             self.want.extend(came_from);
+        } else {
+            self.go(listing::DRIVES.into());
         }
     }
 
     fn arrived(&mut self) {
         self.query.clear();
         self.deep = false;
+        self.skip.clear();
+        self.counts.clear();
+        self.counting = None;
         self.search = None;
         self.found = None;
         self.entries.clear();
@@ -258,6 +307,7 @@ impl Tab {
             self.add_sizes(&mut entries);
             self.set_entries(listing::arrange(entries, self.look.sort), hidden);
             self.unmeasured = true;
+            self.uncounted = true;
             if !self.want.is_empty() {
                 let want: HashSet<_> = std::mem::take(&mut self.want).into_iter().collect();
                 if let Some(i) = self.view.iter().position(|&i| want.contains(&self.entries[i].rel)) {
@@ -269,6 +319,11 @@ impl Tab {
                 }
             }
         }
+    }
+
+    /// For when `hidden` changed: the counts leave out hidden files as well.
+    pub fn recount(&mut self) {
+        self.uncounted = true;
     }
 
     /// Sorts and filters again, after `hidden` or the look changed.
@@ -328,9 +383,10 @@ impl Tab {
     }
 
     fn add_sizes(&self, entries: &mut [Entry]) {
-        if !self.sizes.is_empty() {
+        if !self.sizes.is_empty() || !self.counts.is_empty() {
             for e in entries.iter_mut().filter(|e| e.is_dir) {
                 e.size = self.sizes.get(&e.rel).copied().unwrap_or(0);
+                e.inside = self.counts.get(&e.rel).copied();
             }
         }
     }
@@ -392,6 +448,86 @@ impl Tab {
         }
     }
 
+    /// Counts what's right inside every folder shown, and takes in the results.
+    pub fn count(&mut self, hidden: bool) {
+        if !self.count {
+            (self.counting, self.uncounted) = (None, true);
+            return;
+        }
+        if std::mem::take(&mut self.uncounted) && self.search.is_none() {
+            let todo: Vec<_> = self.entries.iter().filter(|e| e.is_dir).map(|e| e.rel.clone()).collect();
+            let (tx, counts) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (dir, ctx, s) = (self.dir.clone(), self.ctx.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut last = Instant::now();
+                for rel in todo {
+                    if s.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(n) = listing::count_inside(&dir.join(&rel), hidden)
+                        && tx.send((rel, n)).is_err()
+                    {
+                        return;
+                    }
+                    if last.elapsed() > Duration::from_millis(100) {
+                        last = Instant::now();
+                        ctx.request_repaint();
+                    }
+                }
+                drop(tx);
+                ctx.request_repaint();
+            });
+            self.counting = Some(Counting { counts, stop });
+        }
+        let Some(c) = &self.counting else { return };
+        let mut new = false;
+        let done = loop {
+            match c.counts.try_recv() {
+                Ok((rel, n)) => new |= self.counts.insert(rel, n) != Some(n),
+                Err(e) => break e == mpsc::TryRecvError::Disconnected,
+            }
+        };
+        if new {
+            let mut entries = std::mem::take(&mut self.entries);
+            self.add_sizes(&mut entries);
+            self.entries = entries;
+        }
+        if done {
+            self.counting = None;
+            if matches!(self.look.sort.by, Column::Folders | Column::Files) {
+                self.resort(hidden);
+            }
+        }
+    }
+
+    /// Every kind in this folder, as its ending and one file's name, with how many there are.
+    pub fn kinds(&self, hidden: bool) -> Vec<(String, String, usize)> {
+        let mut by: std::collections::BTreeMap<String, (String, usize)> = std::collections::BTreeMap::new();
+        for e in self.entries.iter().filter(|e| hidden || !e.hidden()) {
+            by.entry(kind_key(e)).or_insert_with(|| (e.text.clone(), 0)).1 += 1;
+        }
+        by.into_iter().map(|(k, (name, n))| (k, name, n)).collect()
+    }
+
+    /// Shows or hides every file of a kind.
+    pub fn skip(&mut self, kind: &str, skip: bool, hidden: bool) {
+        if skip {
+            self.skip.insert(kind.into());
+        } else {
+            self.skip.remove(kind);
+        }
+        let marks = self.marks();
+        self.refilter(hidden, marks);
+    }
+
+    /// Folders and files shown, and how many there are altogether.
+    pub fn tally(&self) -> [(usize, usize); 2] {
+        let dirs = self.view.iter().filter(|&&i| self.entries[i].is_dir).count();
+        let all = self.entries.iter().filter(|e| e.is_dir).count();
+        [(dirs, all), (self.view.len() - dirs, self.entries.len() - all)]
+    }
+
     fn marks(&self) -> Marks {
         let name = |i| self.row(i).map(|e| e.rel.clone());
         Marks { cursor: self.cursor.and_then(name), anchor: name(self.anchor) }
@@ -411,7 +547,9 @@ impl Tab {
         if deep {
             self.view = (0..self.entries.len()).collect();
         } else {
-            let shown = (0..self.entries.len()).filter(|&i| hidden || !self.entries[i].hidden());
+            let shown = (0..self.entries.len())
+                .filter(|&i| hidden || !self.entries[i].hidden())
+                .filter(|&i| self.skip.is_empty() || !self.skip.contains(&kind_key(&self.entries[i])));
             if self.query.trim().is_empty() {
                 self.view = shown.collect();
             } else {
@@ -504,6 +642,9 @@ impl Tab {
         }
         let last = self.view.len() - 1;
         let i = match self.cursor {
+            // Home and End mean the first and last, wherever the last click was.
+            None if by == isize::MIN => 0,
+            None if by == isize::MAX => last,
             None => self.anchor.min(last),
             Some(c) => c.saturating_add_signed(by).min(last),
         };
@@ -565,6 +706,10 @@ impl Tab {
     }
 }
 
+fn kind_key(e: &Entry) -> String {
+    if e.is_dir { "/".into() } else { listing::ending(&e.text) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,6 +743,43 @@ mod tests {
         assert_eq!((t.cursor, t.anchor, t.stats().count), (Some(2), 2, 1));
         t.set_look(Look { sort: listing::Sort { by: Column::Name, down: true }, ..t.look }, false);
         assert_eq!((&*t.row(t.cursor.unwrap()).unwrap().text, t.anchor), ("c", 1));
+    }
+
+    #[test]
+    fn hidden_types_are_out_of_reach_and_come_back() {
+        let mut t = tab(&["a.txt", "b.png", "c.TXT"]);
+        assert_eq!(t.kinds(false).iter().map(|k| (&*k.0, k.2)).collect::<Vec<_>>(), [("png", 1), ("txt", 2)]);
+        t.select_all();
+        t.skip("txt", true, false);
+        assert_eq!(t.selection(), [PathBuf::from("/nowhere/b.png")]);
+        assert_eq!(t.tally(), [(0, 0), (1, 3)]);
+        t.skip("txt", false, false);
+        assert_eq!(t.tally()[1], (3, 3));
+    }
+
+    #[test]
+    fn home_and_end_work_with_nothing_selected() {
+        let mut t = tab(&["a", "b", "c"]);
+        t.click(1, false, false);
+        t.deselect();
+        t.cursor = None;
+        t.move_cursor(isize::MIN, false);
+        assert_eq!(t.cursor, Some(0));
+        t.cursor = None;
+        t.move_cursor(isize::MAX, false);
+        assert_eq!(t.cursor, Some(2));
+    }
+
+    #[test]
+    fn going_up_ends_at_the_drives() {
+        let mut t = tab(&[]);
+        t.up();
+        assert_eq!(t.dir, Path::new("/"));
+        t.up();
+        assert!(t.drives());
+        t.up();
+        t.step(true);
+        assert_eq!(t.dir, Path::new("/"));
     }
 
     #[test]

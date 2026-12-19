@@ -1,7 +1,7 @@
 //! Look and feel: neutral greys plus the system accent, or monochrome without one.
 
 use crate::config::{Colours, Style};
-use crate::system_accent;
+use crate::{plasma, system_accent};
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Theme};
 use std::sync::RwLock;
 
@@ -41,7 +41,9 @@ static NOW: RwLock<[Palette; 2]> = RwLock::new([LIGHT, DARK]);
 
 fn work_out(dark: bool, own: &Colours) -> Palette {
     let mut p = if dark { DARK } else { LIGHT };
-    if let Some(c) = system_accent::get() {
+    if let Some(s) = plasma::get().filter(|s| s.dark == dark) {
+        p = s.palette;
+    } else if let Some(c) = system_accent::get() {
         p.accent = system_accent::readable(c, dark);
     }
     let color = |c: Option<[u8; 3]>, usual| c.map_or(usual, |[r, g, b]| Color32::from_rgb(r, g, b));
@@ -63,6 +65,9 @@ pub fn palette(ui: &egui::Ui) -> Palette {
 
 /// For problems.
 pub fn red(ui: &egui::Ui) -> Color32 {
+    if let Some(s) = plasma::get().filter(|s| s.dark == ui.visuals().dark_mode) {
+        return s.red;
+    }
     if ui.visuals().dark_mode { Color32::from_rgb(0xec, 0x64, 0x5e) } else { Color32::from_rgb(0xc0, 0x26, 0x24) }
 }
 
@@ -70,9 +75,11 @@ pub fn usual(dark: bool) -> Palette {
     work_out(dark, &Colours::default())
 }
 
+pub type Styled = Option<(Style, Option<Color32>, u32)>;
+
 /// Restyles the widgets if the system accent or the settings have changed since the last frame.
-pub fn refresh(ctx: &egui::Context, style: &Style, last: &mut Option<(Style, Option<Color32>)>) {
-    let now = Some((*style, system_accent::get()));
+pub fn refresh(ctx: &egui::Context, style: &Style, last: &mut Styled) {
+    let now = Some((*style, system_accent::get(), plasma::version()));
     if now != *last {
         *last = now;
         apply(ctx, style);

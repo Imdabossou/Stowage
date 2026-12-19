@@ -69,7 +69,7 @@ impl App {
                 mark(t.rect);
                 if released {
                     DragAndDrop::clear_payload(ctx);
-                    self.ask(Dialog::Drop { files: files.clone(), dest: t.path, at, run: t.run });
+                    self.land(files.clone(), t, at);
                 }
             }
             Drag::Tab { pane: from, tab } => {
@@ -101,6 +101,15 @@ impl App {
 
     fn dropped(&mut self, files: Vec<PathBuf>, at: Pos2, rects: &[(u64, Rect)]) {
         if let Some(t) = self.target(at, rects).filter(|t| worth_it(&files, t)) {
+            self.land(files, t, at);
+        }
+    }
+
+    /// Asks what to do with them, unless it's the Trash, where only one thing makes sense.
+    fn land(&mut self, files: Vec<PathBuf>, t: Target, at: Pos2) {
+        if in_trash(&t.path) {
+            self.worker.submit(Job::Trash(files));
+        } else {
             self.ask(Dialog::Drop { files, dest: t.path, at, run: t.run });
         }
     }

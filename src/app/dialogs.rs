@@ -7,6 +7,7 @@ impl App {
         let Some(mut d) = self.dialog.take() else { return };
         let keep = match &mut d {
             Dialog::Name { what, text, fresh } => self.name_dialog(ctx, what, text, fresh),
+            Dialog::EmptyTrash => self.empty_dialog(ctx),
             Dialog::Clash(job, names) => self.clash_dialog(ctx, job, names),
             Dialog::Drop { files, dest, at, run } => self.drop_dialog(ctx, files, dest, *at, *run),
             Dialog::OpenWith { .. } => self.open_with_dialog(ctx, &mut d),
@@ -54,6 +55,22 @@ impl App {
                 self.waiting.push_back(newer);
             }
         }
+    }
+
+    fn empty_dialog(&mut self, ctx: &egui::Context) -> bool {
+        let done = modal(ctx, "empty", 420.0, |ui| {
+            ui.heading("Empty the Trash?");
+            ui.label("Everything in it is deleted for good, on every drive. This can't be undone.");
+            ui.horizontal(|ui| {
+                let yes = ui.button("Delete for good").clicked();
+                if yes {
+                    self.worker.submit(Job::EmptyTrash);
+                }
+                yes || ui.button("Cancel").clicked()
+            })
+            .inner
+        });
+        done == Some(false)
     }
 
     pub(super) fn name_dialog(&mut self, ctx: &egui::Context, what: &Naming, text: &mut String, fresh: &mut bool) -> bool {
@@ -265,6 +282,12 @@ impl App {
             Launch(desktop::Program),
         }
         let Dialog::Palette { query, pick, find, fresh, files, programs, folder, inside, loading } = d else { return false };
+        // A whole path typed or pasted after the one that's there replaces it.
+        if *find == Find::Path
+            && let Some(i) = query.rfind("//").or_else(|| query.rfind("/~/"))
+        {
+            *query = query[i + 1..].into();
+        }
         let typed_path = matches!(find, Find::All | Find::Path) && (query.starts_with('/') || query.starts_with('~'));
         let mut items: Vec<(i32, String, String, Item)> = vec![];
         if typed_path {
