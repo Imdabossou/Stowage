@@ -1,9 +1,11 @@
-# Checks, builds and publishes a release when a tag like v0.1.0 is pushed. Can also be run by hand.
+# Checks and builds every push. A tag like v0.1.0 also publishes a release.
 name: build
 
 on:
   push:
+    branches: [main, development]
     tags: ["v*"]
+  pull_request:
   workflow_dispatch:
 
 permissions:
