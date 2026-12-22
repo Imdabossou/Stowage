@@ -177,8 +177,13 @@ pub fn load() -> Read {
 }
 
 pub fn save(json: &str) -> std::io::Result<()> {
-    let path = file().ok_or(std::io::ErrorKind::NotFound)?;
+    write(file().ok_or(std::io::ErrorKind::NotFound)?, json)
+}
+
+fn write(path: PathBuf, json: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
+    // It may be a link into a folder where someone keeps all their settings.
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
     let tmp = path.with_extension(format!("json.{}", std::process::id()));
     std::fs::write(&tmp, json)?;
     std::fs::rename(tmp, path)
@@ -188,6 +193,19 @@ pub fn save(json: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn saving_keeps_a_link() {
+        let t = tempfile::tempdir().unwrap();
+        let (own, link) = (t.path().join("own/config.json"), t.path().join("stowage/config.json"));
+        write(own.clone(), "1").unwrap();
+        std::fs::create_dir(t.path().join("stowage")).unwrap();
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        write(link.clone(), "2").unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(own).unwrap(), "2");
+        assert_eq!(std::fs::read_dir(t.path().join("own")).unwrap().count(), 1);
+    }
 
     #[test]
     fn the_nearest_rule_decides() {

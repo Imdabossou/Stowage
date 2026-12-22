@@ -160,7 +160,7 @@ impl App {
         }
         let dir = !matches!(line, Line::Lately(false));
         if dir && path.is_absolute() {
-            self.drop_rows.push(Target { rect, path: path.into(), run: false });
+            self.drop_rows.push(Target { rect: rect.intersect(ui.clip_rect()), path: path.into(), run: false });
         }
         if r.clicked() {
             self.todo.push(Todo::Open(path.into(), dir));

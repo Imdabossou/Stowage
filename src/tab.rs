@@ -297,13 +297,8 @@ impl Tab {
                 return;
             }
             self.stamps = l.stamps;
-            let mut entries = l.result.unwrap_or_else(|e| {
-                self.error = Some(e);
-                vec![]
-            });
-            if !entries.is_empty() {
-                self.error = None;
-            }
+            let (mut entries, error) = l.result.map_or_else(|e| (vec![], Some(e)), |v| (v, None));
+            self.error = error;
             self.add_sizes(&mut entries);
             self.set_entries(listing::arrange(entries, self.look.sort), hidden);
             self.unmeasured = true;
@@ -755,6 +750,20 @@ mod tests {
         assert_eq!(t.tally(), [(0, 0), (1, 3)]);
         t.skip("txt", false, false);
         assert_eq!(t.tally()[1], (3, 3));
+    }
+
+    #[test]
+    fn an_error_goes_away_with_its_cause() {
+        let mut t = tab(&[]);
+        let mut read = |result| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Loaded { dir: "/nowhere".into(), stamps: HashMap::new(), result }).unwrap();
+            t.loading = Some(rx);
+            t.poll(false);
+            t.error.clone()
+        };
+        assert_eq!(read(Err("gone".into())).as_deref(), Some("gone"));
+        assert_eq!(read(Ok(vec![])), None, "even if the folder is empty");
     }
 
     #[test]

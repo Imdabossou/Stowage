@@ -24,6 +24,7 @@ impl App {
         note: &mut String,
     ) -> bool {
         self.record(ctx, recording, note);
+        let mut leave = false;
         modal(ctx, "settings", 600.0, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Settings");
@@ -45,7 +46,7 @@ impl App {
                     Page::General => self.general_page(ui),
                     Page::Look => self.look_page(ui),
                     Page::Commands => self.commands_page(ui, recording, note),
-                    Page::Layouts => self.layouts_page(ui),
+                    Page::Layouts => leave = self.layouts_page(ui),
                 });
             });
             ui.horizontal(|ui| {
@@ -58,6 +59,7 @@ impl App {
             })
             .inner
         }) == Some(false)
+            && !leave
     }
 
     fn general_page(&mut self, ui: &mut egui::Ui) {
@@ -195,9 +197,11 @@ impl App {
         }
     }
 
-    fn layouts_page(&mut self, ui: &mut egui::Ui) {
+    /// Returns whether to close the settings: the box that asks for a name can only open after that.
+    fn layouts_page(&mut self, ui: &mut egui::Ui) -> bool {
         ui.weak("A layout is a set of panes and tabs you can come back to. Open one from here or from the command box.");
-        if ui.button("Save the current one…").clicked() {
+        let save = ui.button("Save the current one…").clicked();
+        if save {
             self.todo.push(Todo::Run(Action::SaveLayout));
         }
         ui.add_space(4.0);
@@ -221,6 +225,7 @@ impl App {
         if self.config.layouts.is_empty() {
             ui.weak("Nothing saved yet.");
         }
+        save
     }
 
     /// Collects the presses of a new shortcut. A short pause ends it.

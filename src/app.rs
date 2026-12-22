@@ -58,13 +58,15 @@ const BESIDE: [(Column, &str); 5] =
 pub fn run(folders: Vec<PathBuf>, select: bool, theme: Option<String>, size: [f32; 2]) -> eframe::Result {
     let mut viewport =
         egui::ViewportBuilder::default().with_title("Stowage").with_app_id("stowage").with_inner_size(size).with_min_inner_size([640.0, 400.0]);
-    // Known before the window opens, so the desktop's title bar doesn't flash up.
-    viewport = viewport.with_decorations(config::load().config.style.title_bar);
+    // Known before the window opens, so the desktop's title bar doesn't flash up. Only read once:
+    // a damaged file is moved out of the way, so a second look would find nothing wrong.
+    let read = config::load();
+    viewport = viewport.with_decorations(read.config.style.title_bar);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/stowage.png")) {
         viewport = viewport.with_icon(Arc::new(icon));
     }
     let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
-    eframe::run_native("Stowage", options, Box::new(move |cc| Ok(Box::new(App::new(cc, folders, select, theme)))))
+    eframe::run_native("Stowage", options, Box::new(move |cc| Ok(Box::new(App::new(cc, read, folders, select, theme)))))
 }
 
 struct Pane {
@@ -268,13 +270,13 @@ pub struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, folders: Vec<PathBuf>, select: bool, theme_flag: Option<String>) -> App {
+    fn new(cc: &eframe::CreationContext<'_>, read: config::Read, folders: Vec<PathBuf>, select: bool, theme_flag: Option<String>) -> App {
         let ctx = &cc.egui_ctx;
         crate::system_accent::start(ctx);
         plasma::start(ctx);
         // Ctrl and plus change the size of the icons instead.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let config::Read { mut config, problem, may_save } = config::load();
+        let config::Read { mut config, problem, may_save } = read;
         let wake = |ctx: &egui::Context| {
             let ctx = ctx.clone();
             move || ctx.request_repaint()
@@ -467,6 +469,7 @@ impl App {
             }
             Msg::Go(dir) => self.go(dir),
             Msg::Leave(dir) => {
+                self.preview = None;
                 for t in self.panes.values_mut().flat_map(|p| &mut p.tabs).filter(|t| t.dir.starts_with(&dir)) {
                     t.go(home());
                 }
@@ -1102,7 +1105,7 @@ impl App {
                 Todo::Unmount(device, path) => {
                     self.receive(Msg::Leave(path));
                     self.background(move || {
-                        Some(drives::unmount(&device).map_or_else(
+                        Some(leave_drive(&device).map_or_else(
                             |e| Msg::Problem(format!("The drive is still in use: {e}")),
                             |()| Msg::Note("The drive can be unplugged now.".into()),
                         ))
@@ -1111,6 +1114,14 @@ impl App {
             }
         }
     }
+}
+
+/// Whatever was still reading the drive has just been told to stop, which can take a moment.
+fn leave_drive(device: &str) -> Result<(), String> {
+    drives::unmount(device).or_else(|_| {
+        std::thread::sleep(Duration::from_millis(700));
+        drives::unmount(device)
+    })
 }
 
 impl eframe::App for App {
@@ -1144,6 +1155,9 @@ impl eframe::App for App {
                 .default_size(280.0)
                 .size_range(180.0..=900.0)
                 .show(ui, |ui| self.inspector(ui));
+        } else {
+            // Or it would go on reading a folder that nobody is looking at.
+            (self.preview, self.preview_next) = (None, None);
         }
         egui::CentralPanel::default().frame(bare).show(ui, |ui| {
             let mut rects = vec![];

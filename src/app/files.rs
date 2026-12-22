@@ -64,7 +64,7 @@ impl App {
         // The window's own buttons come first.
         let right = if strip.intersects(self.controls) { self.controls.left().min(strip.right()) } else { strip.right() };
         let close_allowed = pane.tabs.len() > 1 || !self.panes.is_empty();
-        let width = ((right - left - 40.0) / pane.tabs.len() as f32).clamp(38.0, 200.0);
+        let width = ((right - left - 40.0) / pane.tabs.len() as f32).clamp(8.0, 200.0);
         for i in 0..pane.tabs.len() {
             let t = &pane.tabs[i];
             let rect = Rect::from_min_max(pos2(left, strip.top() + 5.0), pos2(left + width, strip.bottom()));
@@ -87,6 +87,9 @@ impl App {
             } else if r.hovered() {
                 ui.painter().rect_filled(rect.shrink2(vec2(2.0, 3.0)), 6.0, pal.track.gamma_multiply(0.7));
             }
+            if width < 40.0 && !active {
+                ui.painter().vline(rect.right(), rect.shrink(9.0).y_range(), Stroke::new(1.0, pal.card_stroke));
+            }
             let y = rect.center().y;
             let mut text_at = rect.left() + 12.0;
             let dir = t.dir.clone();
@@ -100,8 +103,11 @@ impl App {
                 }
                 text_at += 24.0;
             }
-            let room = rect.right() - text_at - 28.0;
-            text(ui.painter(), pos2(text_at, y), room, &title, 14.0, if active { pal.text } else { pal.weak });
+            let room = rect.right() - text_at - if width > 60.0 { 28.0 } else { 6.0 };
+            // With very many tabs there's only room for their outlines. Pointing at one still names it.
+            if room > 12.0 {
+                text(ui.painter(), pos2(text_at, y), room, &title, 14.0, if active { pal.text } else { pal.weak });
+            }
             let x = Rect::from_center_size(pos2(rect.right() - 16.0, y), vec2(20.0, 20.0));
             let mut close = r.middle_clicked();
             if close_allowed && !locked && width > 60.0 && (active || r.hovered()) {
@@ -616,6 +622,10 @@ impl App {
 
     /// Dragging from an empty spot selects everything the rectangle touches.
     fn select_band(&mut self, ui: &egui::Ui, t: &mut Tab, back: &egui::Response, origin: egui::Vec2, pal: &Palette) {
+        // The release can go unseen, such as when the list was empty for a moment.
+        if !ui.input(|i| i.pointer.primary_down() || i.pointer.any_released()) {
+            self.band = None;
+        }
         let Some(at) = ui.ctx().pointer_interact_pos().map(|p| p - origin) else { return };
         if back.drag_started_by(egui::PointerButton::Primary) {
             let start = ui.input(|i| i.pointer.press_origin()).map_or(at, |p| p - origin);
@@ -636,7 +646,8 @@ impl App {
         let Some(e) = t.row(i).cloned() else { return };
         let tile = t.look.mode == Mode::Grid;
         let rect = if tile { rect.shrink(3.0) } else { rect };
-        let r = ui.interact(rect, ui.scope_id().with(("row", i)), Sense::click_and_drag());
+        // By name, or an open menu would move on to another file when the list changes.
+        let r = ui.interact(rect, ui.scope_id().with(("row", &e.rel)), Sense::click_and_drag());
         let selected = t.selected.contains(&e.rel);
         let path = t.dir.join(&e.rel);
         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &e.text));
@@ -658,7 +669,7 @@ impl App {
             arrow_hit = self.line(ui, t, &e, &r, rect, fade, columns, pal);
         }
         if e.is_dir || e.exec {
-            self.drop_rows.push(Target { rect, path: path.clone(), run: !e.is_dir });
+            self.drop_rows.push(Target { rect: rect.intersect(ui.clip_rect()), path: path.clone(), run: !e.is_dir });
         }
         if arrow_hit {
             t.toggle(&e.rel, self.config.hidden);

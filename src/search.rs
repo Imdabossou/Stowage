@@ -72,6 +72,8 @@ struct Shared {
     stop: AtomicBool,
     queue_open: AtomicUsize,
     count: AtomicUsize,
+    /// Stops at this many.
+    most: usize,
     found: Mutex<Vec<Found>>,
     query: Mutex<String>,
     /// Signalled when the query changes or the search is dropped.
@@ -90,10 +92,15 @@ pub struct Search {
 
 impl Search {
     pub fn start(dir: PathBuf, query: String, hidden: bool, wake: impl Fn() + Send + 'static) -> Search {
+        Search::up_to(MOST, dir, query, hidden, wake)
+    }
+
+    fn up_to(most: usize, dir: PathBuf, query: String, hidden: bool, wake: impl Fn() + Send + 'static) -> Search {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             queue_open: AtomicUsize::new(1),
             count: AtomicUsize::new(0),
+            most,
             found: Mutex::default(),
             query: Mutex::new(query),
             changed: Condvar::new(),
@@ -140,8 +147,11 @@ fn walk<'a>(scope: &rayon::Scope<'a>, root: &'a Path, rel: PathBuf, s: &'a Share
     let Ok(dir) = std::fs::read_dir(root.join(&rel)) else { return };
     let mut batch = vec![];
     for e in dir.flatten() {
-        if s.stop.load(Ordering::Relaxed) || s.count.load(Ordering::Relaxed) >= MOST {
+        if s.stop.load(Ordering::Relaxed) {
             return;
+        }
+        if s.count.load(Ordering::Relaxed) >= s.most {
+            break;
         }
         let name = e.file_name();
         if !hidden && name.as_encoded_bytes().starts_with(b".") {
@@ -182,7 +192,7 @@ fn collect(dir: &Path, s: &Shared, tx: &mpsc::Sender<Results>, wake: impl Fn()) 
             }
             hits.sort_unstable_by(best);
             let entries = hits.par_iter().map(|&(_, i)| Entry::read(dir, all[i].rel.clone())).collect();
-            if tx.send(Results { query: query.clone(), entries, matched, seen: all.len(), done, full: all.len() >= MOST }).is_err() {
+            if tx.send(Results { query: query.clone(), entries, matched, seen: all.len(), done, full: all.len() >= s.most }).is_err() {
                 return;
             }
             wake();
@@ -239,5 +249,21 @@ mod tests {
         };
         assert_eq!(run(false), ["a/b/target.txt"]);
         assert_eq!(run(true).len(), 2);
+    }
+
+    #[test]
+    fn says_when_it_stopped_at_the_limit() {
+        let t = tempfile::tempdir().unwrap();
+        (0..20).for_each(|i| std::fs::write(t.path().join(format!("f{i}")), "").unwrap());
+        let last = |most| {
+            let s = Search::up_to(most, t.path().into(), "f".into(), false, || {});
+            loop {
+                let r = s.results.recv_timeout(Duration::from_secs(10)).unwrap();
+                if r.done {
+                    return (r.seen, r.full);
+                }
+            }
+        };
+        assert_eq!([last(5), last(100)], [(5, true), (20, false)]);
     }
 }
