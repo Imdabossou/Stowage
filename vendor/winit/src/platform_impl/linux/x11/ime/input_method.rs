@@ -56,6 +56,15 @@ impl InputMethod {
             }
         }
 
+        // Without any styles the list is null, which a slice may never be.
+        if styles.is_null() {
+            return None;
+        }
+        if unsafe { (*styles).supported_styles.is_null() } {
+            unsafe { (xconn.xlib.XFree)(styles.cast()) };
+            return None;
+        }
+
         let mut preedit_style = None;
         let mut none_style = None;
 
